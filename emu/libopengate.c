@@ -38,6 +38,10 @@ enum {
 /* Sony FX3 7.02 constants (verified in MAP.md + physical FX3 hardware runs) */
 #define FX3_APPFW_NATIVE_MODE_OFF 0x0293019cULL
 #define FX3_SYSMODE_MOVIE         3u
+#define FX3_KEY_CUSTOM1           0x000000a7   /* UIBIZ_KEY_TACT_CUSTOM (C1) in appFw.so 0x2f8f8d8 */
+#define FX3_TALLY_MSG_ID          0x905d0046u  /* FX3 red Tally lamp IPC in appFw.so 0x2e488e0 */
+#define OG_C1_POLL_US             100000u      /* 100 ms poll interval */
+#define OG_C1_HOLD_TICKS          15u          /* 1.5 s continuous hold required */
 #define FX3_AVCAM_PHYS_BASE       0x401000000ULL
 #define FX3_AVCAM_KVA             0xffffffc001000000ULL
 #define FX3_VIPT_ALIGN            0x200000ULL
@@ -87,6 +91,11 @@ typedef uint64_t (*dmm_alloc_fn)(uint32_t size, uint32_t *out_id);
 typedef void     (*dmm_free_fn)(uint32_t id);
 typedef uint32_t (*sen_dma_fn)(uint32_t dir, uint64_t src, uint64_t dst, uint32_t size);
 typedef const volatile uint32_t *(*native_mode_fn)(void);
+typedef void    *(*infra_input_inst_fn)(void);
+typedef int      (*infra_input_key_fn)(void *inst, int key_code, uint32_t *out_data5);
+typedef int      (*osal_valloc_msg_fn)(uint32_t qid, void **out_msg, uint32_t size, uint32_t flags);
+typedef int      (*osal_snd_msg_fn)(uint32_t qid, void *msg);
+typedef int      (*osal_free_msg_fn)(uint32_t qid, void *msg);
 
 struct og_persist {
     uint32_t magic;
@@ -581,6 +590,135 @@ static uint32_t resolve_boot_mode(void) {
 typedef int (*gv_fn)(void);
 static void *g_orig_gv_handle = NULL;
 static volatile int g_worker_active = 0;
+static volatile int g_watcher_started = 0;
+static uint32_t g_c1_hold_ticks = 0;
+static int      g_c1_wait_release = 0;
+
+/* Send FX3 red REC Tally lamp state via Sony's native IPC (appFw.so 0x2e488c4: {0x80, state}).
+ * state: 0 = OFF, 1 = ON. Safe no-op if OSAL symbols are unavailable.
+ */
+static void tally_set(uint8_t state) {
+    osal_valloc_msg_fn valloc = (osal_valloc_msg_fn)dlsym(NULL, "osal_valloc_msg_wait");
+    osal_snd_msg_fn    snd    = (osal_snd_msg_fn)dlsym(NULL, "osal_snd_msg");
+    osal_free_msg_fn   freemsg = (osal_free_msg_fn)dlsym(NULL, "osal_free_msg");
+    if (!valloc || !snd) return;
+    void *msg = NULL;
+    if (valloc(FX3_TALLY_MSG_ID, &msg, 2u, 0u) != 0 || !msg) return;
+    uint8_t *b = (uint8_t *)msg;
+    b[0] = 0x80u;
+    b[1] = state;
+    if (snd(FX3_TALLY_MSG_ID, msg) != 0 && freemsg) {
+        freemsg(FX3_TALLY_MSG_ID, msg);
+    }
+}
+
+/* Blink FX3 red Tally lamp for on-set confirmation:
+ *   OPEN_GATE_4K (1):  3 quick blinks (120 ms on / 120 ms off)
+ *   PLAYBACK_ONLY (2): 1 long blink   (500 ms on)
+ *   error:             5 rapid blinks (60 ms on / 60 ms off)
+ */
+static void tally_confirm(int ok, uint32_t mode) {
+    if (!ok) {
+        for (uint32_t i = 0; i < 5u; i++) {
+            tally_set(1u); usleep(60000u);
+            tally_set(0u); usleep(60000u);
+        }
+        return;
+    }
+    if (mode == OG_MODE_OPEN_GATE_4K) {
+        for (uint32_t i = 0; i < 3u; i++) {
+            tally_set(1u); usleep(120000u);
+            tally_set(0u); usleep(120000u);
+        }
+    } else {
+        tally_set(1u); usleep(500000u);
+        tally_set(0u);
+    }
+}
+
+/* Read current physical pressed state of Custom Button 1 (0x000000a7) via lock-free InfraInput cache.
+ * Returns 1 if held down, 0 otherwise.
+ */
+static int read_c1_pressed(void) {
+    infra_input_inst_fn get_inst = (infra_input_inst_fn)dlsym(NULL, "_ZN10InfraInput11GetInstanceEv");
+    infra_input_key_fn  get_key  = (infra_input_key_fn)dlsym(NULL, "_ZN10InfraInput20GetPhyKeyStatusCacheEiP21_InfraInputPhyKeyData");
+    if (!get_inst || !get_key) return 0;
+    void *inst = get_inst();
+    if (!inst) return 0;
+    uint32_t data[5] = {0, 0, 0, 0, 0};
+    int st = get_key(inst, FX3_KEY_CUSTOM1, data);
+    if (st == 0x7fffffff) return 0; /* key not found */
+    return (data[2] != 0u || st == 1) ? 1 : 0;
+}
+
+static int is_photo_mode_now(void) {
+    uint64_t libmpr_base = 0, appfw_base = 0;
+    if (find_module_bases(&libmpr_base, &appfw_base) != OG_OK) return 0;
+    native_mode_fn get_mode = (native_mode_fn)(uintptr_t)(appfw_base + FX3_APPFW_NATIVE_MODE_OFF);
+    const volatile uint32_t *sysmode = get_mode();
+    return (sysmode && *sysmode != FX3_SYSMODE_MOVIE) ? 1 : 0;
+}
+
+/* One 100 ms tick of the C1 hold state machine (exported for deterministic Unicorn verification).
+ * Returns: 0 = no toggle, 1 = toggled to OPEN_GATE_4K, 2 = toggled to PLAYBACK_ONLY, <0 = toggle error.
+ */
+__attribute__((visibility("default")))
+int og_c1_poll_step(void) {
+    if (__atomic_load_n(&g_worker_active, __ATOMIC_ACQUIRE) != 0) {
+        g_c1_hold_ticks = 0;
+        return 0;
+    }
+    int pressed = read_c1_pressed();
+    if (!pressed) {
+        g_c1_hold_ticks = 0;
+        g_c1_wait_release = 0;
+        return 0;
+    }
+    if (g_c1_wait_release) return 0;
+    if (!is_photo_mode_now()) {
+        /* Never toggle in Movie mode; let C1 keep its normal Movie function */
+        g_c1_hold_ticks = 0;
+        return 0;
+    }
+    g_c1_hold_ticks++;
+    if (g_c1_hold_ticks < OG_C1_HOLD_TICKS) return 0;
+
+    /* 1.5 s continuous C1 hold in Photo mode -> toggle OPEN_GATE_4K <-> PLAYBACK_ONLY */
+    g_c1_wait_release = 1;
+    g_c1_hold_ticks = 0;
+    uint32_t next_mode = (g_mode == OG_MODE_OPEN_GATE_4K) ? OG_MODE_PLAYBACK_ONLY : OG_MODE_OPEN_GATE_4K;
+    int rc = reconcile(next_mode);
+    if (rc == OG_OK) {
+        int prc = persist_save(next_mode);
+        g_last_err = prc;
+        tally_confirm(1, next_mode);
+        return (int)next_mode;
+    }
+    g_last_err = rc;
+    tally_confirm(0, 0);
+    return rc;
+}
+
+static void *og_c1_watcher_thread(void *arg) {
+    (void)arg;
+    for (;;) {
+        usleep(OG_C1_POLL_US);
+        og_c1_poll_step();
+    }
+    return NULL;
+}
+
+static void og_start_c1_watcher_once(void) {
+    if (__atomic_exchange_n(&g_watcher_started, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+    uint64_t tid = 0;
+    if (pthread_create(&tid, NULL, og_c1_watcher_thread, NULL) == 0) {
+        pthread_detach(tid);
+    } else {
+        __atomic_store_n(&g_watcher_started, 0, __ATOMIC_RELEASE);
+    }
+}
 
 static int forward_gv(const char *sym) {
     if (!g_orig_gv_handle) {
@@ -614,6 +752,7 @@ static void *og_boot_worker(void *arg) {
 }
 
 static void og_spawn_boot_worker(void) {
+    og_start_c1_watcher_once();
     if (__atomic_exchange_n(&g_worker_active, 1, __ATOMIC_ACQ_REL) != 0) {
         return;
     }

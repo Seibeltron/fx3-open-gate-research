@@ -18,7 +18,7 @@
    - Integrates all 598 sites / 38 guards: `L5 + L16 + L19v2 + S16 + I19` + `avdec32_fx3_v1` (with full-stream `/proc/self/maps`, cached `/dev/mem` writes, 64-byte CP DMA read cache, and VIPT color-aligned `mmap` + `CTR_EL0` + `dc cvau`/`ic ivau` I-cache maintenance) — **3-mode `reconcile()` round-trip verified live on physical FX3 7.02 silicon (RAM-only, 0 flash writes, 4.58 s)**.
    - 3 modes: `OFF (0)`, `OPEN_GATE_4K (1)` (3:2 recording + 3:2 playback), and `PLAYBACK_ONLY (2)` (stock 16:9 / 60p / 120p / S&Q recording with 3:2 playback active).
    - SD/CFexpress boot override markers: `OPENGATE.OFF` (highest priority emergency stock boot) > `OPENGATE.PB` > `OPENGATE.ON` > persisted `/setting/open_gate.dat`.
-   - **`emu/run_fx3_emu.py`** runs **15/15 Unicorn AArch64 emulation checks** against your own locally unpacked FX3 7.02 firmware images (`im.elf`, `libIMDB.so`, `appFw.so`, `cpapp-b.bin`, `av-cam.bin`, `libmpr.so`).
+   - **`emu/run_fx3_emu.py`** runs **19/19 Unicorn AArch64 emulation checks** (including C1 1.5 s Photo-mode hold toggle + FX3 red Tally LED blink feedback via `InfraInput::GetPhyKeyStatusCache` + `0x905d0046`) against your own locally unpacked FX3 7.02 firmware images (`im.elf`, `libIMDB.so`, `appFw.so`, `cpapp-b.bin`, `av-cam.bin`, `libmpr.so`).
 
 ## Reproducing the offline Unicorn emulation
 Supply your own locally decrypted/unpacked FX3 7.02 `BODYDATA.DAT` (via `fwtool.py`) and a sibling clone of `ArcaneLantern/fx3-open-gate-test`:

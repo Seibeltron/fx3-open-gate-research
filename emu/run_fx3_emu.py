@@ -287,26 +287,27 @@ def run_suite_2():
     assert ("dlsym", hex(FAKE_OG_HANDLE), "GetVersion_init") in events
     assert ("dlopen", "/usr/lib/libInfraGetVersion.so") in events
     assert ("forwarded", "orig_GetVersion_init") in events
-    assert len(spawned_workers) == 1 and ("pthread_detach", hex(0xBEEF0001)) in events
-    # Run the detached background worker (clears g_worker_active & checks /setting/open_gate.dat)
+    assert len(spawned_workers) == 2  # 1x C1 watcher thread + 1x boot worker
+    # Boot worker is the second spawned thread (index 1); run it to clear g_worker_active
     wfn, warg = spawned_workers.pop()
     call_fn(mu, wfn, (warg,))
     assert ("open", "/setting/open_gate.dat") in events
-    print("  PASS  im.elf 0x405f5c loaded slot [51] -> forwarded GetVersion_init() + ran detached boot worker")
+    print("  PASS  im.elf 0x405f5c loaded slot [51] -> forwarded GetVersion_init() + started C1 watcher + boot worker")
 
     # Execute Sony's real im.elf warm-boot resume dispatcher FUN_004055f8(handle, "GetVersion_res", 1)!
     res_str_va = STACK_TOP - 0x80
     mu.mem_write(res_str_va, b"GetVersion_res\x00")
     events.clear()
+    spawned_workers.clear()
     rc_res = call_fn(mu, 0x4055F8, (FAKE_OG_HANDLE, res_str_va, 1))
     assert rc_res == 0
     assert ("dlsym", hex(FAKE_OG_HANDLE), "GetVersion_res") in events
     assert ("forwarded", "orig_GetVersion_res") in events
-    assert len(spawned_workers) == 1
+    assert len(spawned_workers) == 1  # C1 watcher is already running; only 1 boot worker spawned!
     wfn, warg = spawned_workers.pop()
     call_fn(mu, wfn, (warg,))
     assert ("open", "/setting/open_gate.dat") in events
-    print("  PASS  im.elf 0x4055f8 dispatched GetVersion_res() -> forwarded stock + ran warm-boot worker")
+    print("  PASS  im.elf 0x4055f8 dispatched GetVersion_res() -> forwarded stock + warm-boot worker (no dup watcher)")
     return 2
 
 
@@ -410,6 +411,11 @@ def run_suite_3():
         "pthread_create": STUB_BASE + 0xE0,
         "pthread_detach": STUB_BASE + 0xF0,
         "usleep": STUB_BASE + 0x100,
+        "_ZN10InfraInput11GetInstanceEv": STUB_BASE + 0x110,
+        "_ZN10InfraInput20GetPhyKeyStatusCacheEiP21_InfraInputPhyKeyData": STUB_BASE + 0x120,
+        "osal_valloc_msg_wait": STUB_BASE + 0x130,
+        "osal_snd_msg": STUB_BASE + 0x140,
+        "osal_free_msg": STUB_BASE + 0x150,
     }
 
     og_exports = load_elf_into_uc(mu, BUILD / "libopengate.so", 0x20000000, stub_map=stubs)
@@ -434,7 +440,10 @@ def run_suite_3():
         "vipt_pages": {},    # mapped_page_va -> (res_va, av_file_off)
         "av_maps": {},       # mapped_va -> (size, av_file_off, len)
         "fail_dma_write_at": None,  # 1-based write count to fail
+        "c1_pressed": 0,
+        "tally_events": [],
     }
+    TALLY_MSG_BUF = STUB_BASE + 0x1800
 
     proc_maps_text = (
         "".join(f"{0x7000000000 + i*0x10000:012x}-{0x7000001000 + i*0x10000:012x} r-xp 00000000 b3:0f {i} /usr/lib/libpad_{i:03d}.so\n" for i in range(90))
@@ -475,6 +484,28 @@ def run_suite_3():
         if addr == stubs["dlsym"]:
             sym = read_cstr(mu, x1)
             ret_val(stubs.get(sym, 0))
+        elif addr == stubs["usleep"]:
+            ret_val(0)
+        elif addr == stubs["_ZN10InfraInput11GetInstanceEv"]:
+            ret_val(0xCAFE1000)
+        elif addr == stubs["_ZN10InfraInput20GetPhyKeyStatusCacheEiP21_InfraInputPhyKeyData"]:
+            assert x0 == 0xCAFE1000 and (x1 & 0xFFFFFFFF) == 0xA7, f"Unexpected key query: {hex(x1)}"
+            pressed = state["c1_pressed"]
+            if x2:
+                mu.mem_write(x2, struct.pack("<IIIII", 0xA7, 0, pressed, 0, 0))
+            ret_val(pressed)
+        elif addr == stubs["osal_valloc_msg_wait"]:
+            assert (x0 & 0xFFFFFFFF) == 0x905D0046 and (x2 & 0xFFFFFFFF) == 2
+            mu.mem_write(x1, struct.pack("<Q", TALLY_MSG_BUF))
+            ret_val(0)
+        elif addr == stubs["osal_snd_msg"]:
+            assert (x0 & 0xFFFFFFFF) == 0x905D0046 and x1 == TALLY_MSG_BUF
+            hdr, st = struct.unpack("<BB", bytes(mu.mem_read(TALLY_MSG_BUF, 2)))
+            assert hdr == 0x80
+            state["tally_events"].append(st)
+            ret_val(0)
+        elif addr == stubs["osal_free_msg"]:
+            ret_val(0)
         elif addr == stubs["_Z9dmm_allocjPj"]:
             assert x0 == 0x1000
             state["dmm_allocs"] += 1
@@ -649,12 +680,14 @@ def run_suite_3():
                 sz, av_off, mlen = state["av_maps"].pop(x0)
                 cam.av[av_off:av_off + mlen] = mu.mem_read(x0, mlen)
                 mu.mem_unmap(x0, sz)
+                if not state["av_maps"] and not state["vipt_res"]:
+                    state["vipt_next"] = VIPT_POOL_BASE
                 state["munmaps"] += 1
                 ret_val(0)
             else:
                 raise AssertionError(f"Unexpected munmap({hex(x0)}, {hex(x1)})")
 
-    mu.hook_add(U.UC_HOOK_CODE, hook_code, begin=STUB_BASE, end=STUB_BASE + 0x100)
+    mu.hook_add(U.UC_HOOK_CODE, hook_code, begin=STUB_BASE, end=STUB_BASE + 0x200)
 
     def check_no_leaks():
         assert len(state["fds"]) == 0, f"FD leak: {state['fds']}"
@@ -849,7 +882,61 @@ def run_suite_3():
     assert rc == -9, f"Expected OG_ERR_IO (-9), got {rc}"
     verify_mode_sites(0)
     check_no_leaks()
-    print("  PASS [11/11] Mid-apply DMA fault at write #25: automatic rollback restored exact Sony stock SHA-256 (0 leaks)")
+    print("  PASS [11/15] Mid-apply DMA fault at write #25: automatic rollback restored exact Sony stock SHA-256 (0 leaks)")
+    passed += 1
+
+    # Case 12: C1 short tap (1.0 s = 10 ticks) in Photo mode -> must NOT toggle!
+    set_sysmode(4)  # Photo mode (real FX3 *sysmode=4)
+    state["tally_events"].clear()
+    state["c1_pressed"] = 1
+    for _ in range(10):
+        assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
+    state["c1_pressed"] = 0
+    assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
+    assert call_fn(mu, og_exports["og_selected"]) == 0 and len(state["tally_events"]) == 0
+    print("  PASS [12/15] C1 short tap (1.0s) in Photo mode: ignored (0 toggles, 0 tally blinks)")
+    passed += 1
+
+    # Case 13: C1 long hold (2.0 s = 20 ticks) in Movie mode (*sysmode=3) -> must NOT toggle!
+    set_sysmode(3)  # Movie mode
+    state["c1_pressed"] = 1
+    for _ in range(20):
+        assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
+    state["c1_pressed"] = 0
+    assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
+    assert call_fn(mu, og_exports["og_selected"]) == 0 and len(state["tally_events"]) == 0
+    print("  PASS [13/15] C1 long hold (2.0s) in Movie mode: ignored (C1 keeps normal Movie function)")
+    passed += 1
+
+    # Case 14: C1 hold 1.5 s (15 ticks) in Photo mode -> toggles OFF -> OPEN_GATE_4K, persists, 3x tally blinks, debounced!
+    set_sysmode(4)
+    state["tally_events"].clear()
+    state["c1_pressed"] = 1
+    res = [s32(call_fn(mu, og_exports["og_c1_poll_step"])) for _ in range(15)]
+    assert res[:14] == [0] * 14 and res[14] == 1, f"Unexpected C1 toggle result: {res}"
+    # Holding 10 more ticks without releasing must be debounced (no double-toggle!)
+    for _ in range(10):
+        assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
+    assert call_fn(mu, og_exports["og_selected"]) == 1
+    assert state["tally_events"] == [1, 0, 1, 0, 1, 0], f"Expected 3x tally blinks, got {state['tally_events']}"
+    verify_mode_sites(1)
+    check_no_leaks()
+    print("  PASS [14/15] C1 hold 1.5s in Photo mode -> OPEN_GATE_4K (all 598 sites ON, 3x red tally blink, debounced)")
+    passed += 1
+
+    # Case 15: Release C1, then hold 1.5 s in Photo mode -> toggles OPEN_GATE_4K -> PLAYBACK_ONLY (stock 16:9 rec + 3:2 playback), 1x long blink!
+    state["c1_pressed"] = 0
+    assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
+    state["tally_events"].clear()
+    state["c1_pressed"] = 1
+    res = [s32(call_fn(mu, og_exports["og_c1_poll_step"])) for _ in range(15)]
+    assert res[:14] == [0] * 14 and res[14] == 2, f"Unexpected C1 toggle-back result: {res}"
+    assert call_fn(mu, og_exports["og_selected"]) == 2
+    assert state["tally_events"] == [1, 0], f"Expected 1x long tally blink, got {state['tally_events']}"
+    verify_mode_sites(2)
+    verify_patched_avcam_playback_exec()
+    check_no_leaks()
+    print("  PASS [15/15] C1 hold 1.5s again in Photo mode -> PLAYBACK_ONLY (100% stock 16:9 rec + 3:2 playback, 1x long tally blink)")
     passed += 1
 
     return passed
