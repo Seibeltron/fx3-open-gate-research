@@ -10,12 +10,12 @@
 **Source code and documentation only** — zero Sony proprietary binaries or firmware files are included.
 
 1. **[MAP.md](MAP.md)** — Static/runtime architectural map of Sony ILME-FX3 Ver. 7.02 (`im.elf`, `libIMDB.so`, `libtestcmd_scn.so`, `libsencore.so`, `appFw.so`, `av-cam.bin`, `cpapp-b.bin`, `libmpr.so`, and `DmmCfg.bin`), including:
-   - Hardware-proven active boot hook: `libIMDB.so` slot `[161]` (`libtestcmd_scn.so`, `mod_id=0xdc`), verified from live `/proc/self/maps` to load on every normal boot right after `appFw.so`, `libsencore.so`, and `libmpr.so`.
+   - Hardware-proven cold+warm boot hook: `libIMDB.so` slot `[51]` (`libInfraGetVersion.so`, `id=0x32f`), confirmed in live FX3 `/proc/snsc_boot_time` at `400.811 ms` (`Ir 094_res_all` warm resume) with 100% passthrough to untouched stock `/usr/lib/libInfraGetVersion.so` + detached background `pthread` worker.
    - Root-cause trace and hardware-verified 7-instruction fix (`avdec32_fx3_v1`) for in-camera 3:2 (`3840×2560`) 10-bit playback on FX3 7.02.
 2. **[playback_fix/](playback_fix/)** — Generator, ARM64 machine-code emulator, and ELF E2E test harness for **`avdec32_fx3_v1`** (hardware-verified on physical ILME-FX3 7.02 for XAVC HS 4K 10-bit HEVC, XAVC S-I 4K 10-bit All-Intra 4:2:2, and stock 16:9 clips; submitted upstream in [ArcaneLantern/fx3-open-gate-test#12](https://github.com/ArcaneLantern/fx3-open-gate-test/pull/12)).
 3. **[emu/](emu/)** — Offline-emulated permanent-plugin prototype (`/usr/lib/libopengate.so`, ~46 KB freestanding AArch64):
-   - Hooks `libIMDB.so` slot `[161]` without modifying any core Sony binary on disk (`appFw.so`, `av-cam.bin`, `cpapp-b.bin`, `libmpr.so` remain 100% stock on flash and are patched in RAM at boot).
-   - Integrates all 598 sites / 38 guards: `L5 + L16 + L19v2 + S16 + I19` + `avdec32_fx3_v1` (with VIPT color-aligned `mmap` + `CTR_EL0` check + `dc cvau` / `ic ivau` I-cache maintenance).
+   - Hooks `libIMDB.so` slot `[51]` (`id=0x32f`, 100% passthrough to untouched `/usr/lib/libInfraGetVersion.so` + detached `pthread` readiness worker) without modifying any core Sony binary on disk (`appFw.so`, `av-cam.bin`, `cpapp-b.bin`, `libmpr.so` remain 100% stock on flash and are patched in RAM at boot).
+   - Integrates all 598 sites / 38 guards: `L5 + L16 + L19v2 + S16 + I19` + `avdec32_fx3_v1` (with full-stream `/proc/self/maps`, cached `/dev/mem` writes, 64-byte CP DMA read cache, and VIPT color-aligned `mmap` + `CTR_EL0` + `dc cvau`/`ic ivau` I-cache maintenance) — **3-mode `reconcile()` round-trip verified live on physical FX3 7.02 silicon (RAM-only, 0 flash writes, 4.58 s)**.
    - 3 modes: `OFF (0)`, `OPEN_GATE_4K (1)` (3:2 recording + 3:2 playback), and `PLAYBACK_ONLY (2)` (stock 16:9 / 60p / 120p / S&Q recording with 3:2 playback active).
    - SD/CFexpress boot override markers: `OPENGATE.OFF` (highest priority emergency stock boot) > `OPENGATE.PB` > `OPENGATE.ON` > persisted `/setting/open_gate.dat`.
    - **`emu/run_fx3_emu.py`** runs **15/15 Unicorn AArch64 emulation checks** against your own locally unpacked FX3 7.02 firmware images (`im.elf`, `libIMDB.so`, `appFw.so`, `cpapp-b.bin`, `av-cam.bin`, `libmpr.so`).

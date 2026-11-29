@@ -8,8 +8,8 @@ Executes REAL compiled AArch64 machine code on Unicorn ARM64:
            against the real unpacked FX3 7.02 cpapp-b.bin, av-cam.bin, and libmpr.so images (8 scenarios).
 """
 import hashlib
-import os
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -159,20 +159,21 @@ def run_suite_1():
     entries_ptr = call_fn(mu, exports["IMDB_get_entries"])
     assert entries_ptr > imdb_base
 
-    # Verify our patched active boot slot [161] (id 0xdc, mask 0x7fffffff, formerly libtestcmd_scn.so)
-    e161 = call_fn(mu, exports["IMDB_find_entry"], (0xDC, 0x7FFFFFFF))
-    assert e161 != 0, "IMDB_find_entry(0xdc) returned NULL"
-    ptrs = [struct.unpack("<Q", bytes(mu.mem_read(e161 + off, 8)))[0] for off in range(0x10, 0x48, 8)]
+    # Verify our patched hardware-proven cold+warm boot slot [51] (id 0x32f, formerly libInfraGetVersion.so)
+    e51 = call_fn(mu, exports["IMDB_find_entry"], (0x32F, 0x7FFFFFFF))
+    assert e51 != 0, "IMDB_find_entry(0x32f) returned NULL"
+    ptrs = [struct.unpack("<Q", bytes(mu.mem_read(e51 + off, 8)))[0] for off in range(0x10, 0x48, 8)]
     strs = [read_cstr(mu, p) for p in ptrs]
-    assert strs == ["libopengate.so", "og_init", "og_exit", "", "", "", ""], f"Unexpected slot 161: {strs}"
-    print(f"  PASS  IMDB_find_entry(0xdc) slot [161] -> {strs}")
+    assert strs == ["libopengate.so", "GetVersion_init", "GetVersion_exit", "GetVersion_sus", "GetVersion_res", "", ""], f"Unexpected slot 51: {strs}"
+    print(f"  PASS  IMDB_find_entry(0x32f) slot [51] -> {strs}")
 
-    # Verify core Sony modules (and unused slot [223] libIMSample.so) remain 100% intact
+    # Verify core Sony modules (plus libtestcmd_scn.so & libIMSample.so) remain 100% intact
     for mod_id, mask, want_so in [
         (0x83, 0xFFFFFF9F, "appFw.so"),
         (0x3C, 0xFFFFFF9F, "libmpr.so"),
         (0x16F, 0xFFFFFF9F, "libJiritsu.so"),
         (0x258, 0x7FFFFFFF, "libBizInitializer.so"),
+        (0xDC, 0x7FFFFFFF, "libtestcmd_scn.so"),
         (0x7EF, 0x7FFFFFFF, "libIMSample.so"),
     ]:
         ep = call_fn(mu, exports["IMDB_find_entry"], (mod_id, mask))
@@ -180,7 +181,7 @@ def run_suite_1():
         so_ptr = struct.unpack("<Q", bytes(mu.mem_read(ep + 0x10, 8)))[0]
         got_so = read_cstr(mu, so_ptr)
         assert got_so == want_so, f"Expected {want_so}, got {got_so}"
-    print("  PASS  All core Sony IMDB entries + slot [223] (libIMSample.so) untouched")
+    print("  PASS  All core Sony IMDB entries + libtestcmd_scn.so + libIMSample.so untouched")
     return 2
 
 
@@ -188,10 +189,10 @@ def run_suite_1():
 # SUITE 2: Real Sony im.elf loader (0x405f5c) + resume dispatcher (0x4055f8)
 # ==============================================================================
 def run_suite_2():
-    print("\n=== SUITE 2: Real FX3 7.02 im.elf loader -> libIMDB_patched.so -> libopengate.so (Unicorn ARM64) ===")
+    print("\n=== SUITE 2: Real FX3 7.02 im.elf loader -> libIMDB_patched.so -> libopengate.so passthrough (Unicorn ARM64) ===")
     mu = init_uc_base()
 
-    # Create stub table for im.elf's dlopen/dlsym/dlerror/dlclose
+    # Create stub table for im.elf & libopengate passthrough/worker
     mu.mem_map(STUB_BASE, 0x2000)
     mu.mem_write(STUB_BASE, b"\xc0\x03\x5f\xd6" * (0x2000 // 4))  # RET everywhere
     stub_addrs = {
@@ -200,6 +201,13 @@ def run_suite_2():
         "dlerror": STUB_BASE + 0x20,
         "dlclose": STUB_BASE + 0x30,
         "open": STUB_BASE + 0x40,
+        "pthread_create": STUB_BASE + 0x50,
+        "pthread_detach": STUB_BASE + 0x60,
+        "usleep": STUB_BASE + 0x70,
+        "orig_gv_init": STUB_BASE + 0x80,
+        "orig_gv_res": STUB_BASE + 0x90,
+        "orig_gv_sus": STUB_BASE + 0xA0,
+        "orig_gv_exit": STUB_BASE + 0xB0,
     }
 
     imdb_exports = load_elf_into_uc(mu, BUILD / "libIMDB_patched.so", 0x10000000)
@@ -207,53 +215,98 @@ def run_suite_2():
     load_elf_into_uc(mu, DEV / "nflasha15_unpacked/bin/im.elf", 0x0, stub_map=stub_addrs)
 
     events = []
-    FAKE_HANDLE = 0xCAFE0001
+    spawned_workers = []
+    FAKE_OG_HANDLE = 0xCAFE0001
+    FAKE_GV_HANDLE = 0xCAFE0002
 
     def hook_code(mu, addr, size, _):
         if addr == stub_addrs["dlopen"]:
             name = read_cstr(mu, mu.reg_read(A.UC_ARM64_REG_X0))
             events.append(("dlopen", name))
-            mu.reg_write(A.UC_ARM64_REG_X0, FAKE_HANDLE if name == "libopengate.so" else 0)
+            if name == "libopengate.so":
+                mu.reg_write(A.UC_ARM64_REG_X0, FAKE_OG_HANDLE)
+            elif name == "/usr/lib/libInfraGetVersion.so":
+                mu.reg_write(A.UC_ARM64_REG_X0, FAKE_GV_HANDLE)
+            else:
+                mu.reg_write(A.UC_ARM64_REG_X0, 0)
         elif addr == stub_addrs["dlsym"]:
             h = mu.reg_read(A.UC_ARM64_REG_X0)
             sym = read_cstr(mu, mu.reg_read(A.UC_ARM64_REG_X1))
             events.append(("dlsym", hex(h), sym))
-            mu.reg_write(A.UC_ARM64_REG_X0, og_exports.get(sym, 0) if h == FAKE_HANDLE else 0)
-        elif addr == stub_addrs["dlerror"]:
+            if h == FAKE_OG_HANDLE:
+                mu.reg_write(A.UC_ARM64_REG_X0, og_exports.get(sym, 0))
+            elif h == FAKE_GV_HANDLE:
+                m = {
+                    "GetVersion_init": stub_addrs["orig_gv_init"],
+                    "GetVersion_res": stub_addrs["orig_gv_res"],
+                    "GetVersion_sus": stub_addrs["orig_gv_sus"],
+                    "GetVersion_exit": stub_addrs["orig_gv_exit"],
+                }
+                mu.reg_write(A.UC_ARM64_REG_X0, m.get(sym, 0))
+            else:
+                mu.reg_write(A.UC_ARM64_REG_X0, 0)
+        elif addr in (stub_addrs["orig_gv_init"], stub_addrs["orig_gv_res"], stub_addrs["orig_gv_sus"], stub_addrs["orig_gv_exit"]):
+            tag = {
+                stub_addrs["orig_gv_init"]: "orig_GetVersion_init",
+                stub_addrs["orig_gv_res"]: "orig_GetVersion_res",
+                stub_addrs["orig_gv_sus"]: "orig_GetVersion_sus",
+                stub_addrs["orig_gv_exit"]: "orig_GetVersion_exit",
+            }[addr]
+            events.append(("forwarded", tag))
             mu.reg_write(A.UC_ARM64_REG_X0, 0)
-        elif addr == stub_addrs["dlclose"]:
+        elif addr == stub_addrs["pthread_create"]:
+            tid_ptr = mu.reg_read(A.UC_ARM64_REG_X0)
+            fn_va = mu.reg_read(A.UC_ARM64_REG_X2)
+            arg_va = mu.reg_read(A.UC_ARM64_REG_X3)
+            mu.mem_write(tid_ptr, struct.pack("<Q", 0xBEEF0001))
+            spawned_workers.append((fn_va, arg_va))
+            events.append(("pthread_create", hex(fn_va)))
+            mu.reg_write(A.UC_ARM64_REG_X0, 0)
+        elif addr == stub_addrs["pthread_detach"]:
+            events.append(("pthread_detach", hex(mu.reg_read(A.UC_ARM64_REG_X0))))
+            mu.reg_write(A.UC_ARM64_REG_X0, 0)
+        elif addr in (stub_addrs["dlerror"], stub_addrs["dlclose"], stub_addrs["usleep"]):
             mu.reg_write(A.UC_ARM64_REG_X0, 0)
         elif addr == stub_addrs["open"]:
-            # /setting/open_gate.dat absent -> returns -1 so og_init/og_resume return OG_OK cleanly
             path = read_cstr(mu, mu.reg_read(A.UC_ARM64_REG_X0))
             events.append(("open", path))
             mu.reg_write(A.UC_ARM64_REG_X0, (-1) & 0xFFFFFFFFFFFFFFFF)
 
     mu.hook_add(U.UC_HOOK_CODE, hook_code, begin=STUB_BASE, end=STUB_BASE + 0x100)
 
-    # Fetch real active boot slot [161] (id 0xdc) via IMDB_find_entry
-    e161 = call_fn(mu, imdb_exports["IMDB_find_entry"], (0xDC, 0x7FFFFFFF))
+    # Fetch live-proven cold+warm boot slot [51] (id 0x32f) via IMDB_find_entry
+    e51 = call_fn(mu, imdb_exports["IMDB_find_entry"], (0x32F, 0x7FFFFFFF))
     out_handle_va = STACK_TOP - 0x40
     mu.mem_write(out_handle_va, b"\x00" * 8)
 
-    # Execute Sony's real im.elf loader FUN_00405f5c(e161, &handle)!
-    rc_load = call_fn(mu, 0x405F5C, (e161, out_handle_va))
+    # Execute Sony's real im.elf loader FUN_00405f5c(e51, &handle) -> GetVersion_init()!
+    rc_load = call_fn(mu, 0x405F5C, (e51, out_handle_va))
     got_handle = struct.unpack("<Q", bytes(mu.mem_read(out_handle_va, 8)))[0]
-    assert rc_load == 0 and got_handle == FAKE_HANDLE, f"im.elf loader failed: rc={rc_load}, h={hex(got_handle)}"
+    assert rc_load == 0 and got_handle == FAKE_OG_HANDLE, f"im.elf loader failed: rc={rc_load}, h={hex(got_handle)}"
     assert ("dlopen", "libopengate.so") in events
-    assert ("dlsym", hex(FAKE_HANDLE), "og_init") in events
+    assert ("dlsym", hex(FAKE_OG_HANDLE), "GetVersion_init") in events
+    assert ("dlopen", "/usr/lib/libInfraGetVersion.so") in events
+    assert ("forwarded", "orig_GetVersion_init") in events
+    assert len(spawned_workers) == 1 and ("pthread_detach", hex(0xBEEF0001)) in events
+    # Run the detached background worker (clears g_worker_active & checks /setting/open_gate.dat)
+    wfn, warg = spawned_workers.pop()
+    call_fn(mu, wfn, (warg,))
     assert ("open", "/setting/open_gate.dat") in events
-    print("  PASS  im.elf 0x405f5c loaded libopengate.so via active slot [161] and executed real og_init()")
+    print("  PASS  im.elf 0x405f5c loaded slot [51] -> forwarded GetVersion_init() + ran detached boot worker")
 
-    # Also verify im.elf's resume dispatcher FUN_004055f8(handle, "og_resume", 1) works with our exported symbol!
+    # Execute Sony's real im.elf warm-boot resume dispatcher FUN_004055f8(handle, "GetVersion_res", 1)!
     res_str_va = STACK_TOP - 0x80
-    mu.mem_write(res_str_va, b"og_resume\x00")
+    mu.mem_write(res_str_va, b"GetVersion_res\x00")
     events.clear()
-    rc_res = call_fn(mu, 0x4055F8, (FAKE_HANDLE, res_str_va, 1))
+    rc_res = call_fn(mu, 0x4055F8, (FAKE_OG_HANDLE, res_str_va, 1))
     assert rc_res == 0
-    assert ("dlsym", hex(FAKE_HANDLE), "og_resume") in events
+    assert ("dlsym", hex(FAKE_OG_HANDLE), "GetVersion_res") in events
+    assert ("forwarded", "orig_GetVersion_res") in events
+    assert len(spawned_workers) == 1
+    wfn, warg = spawned_workers.pop()
+    call_fn(mu, wfn, (warg,))
     assert ("open", "/setting/open_gate.dat") in events
-    print("  PASS  im.elf 0x4055f8 dispatched real og_resume() cleanly")
+    print("  PASS  im.elf 0x4055f8 dispatched GetVersion_res() -> forwarded stock + ran warm-boot worker")
     return 2
 
 
@@ -353,6 +406,10 @@ def run_suite_3():
         "_Z9dmm_allocjPj": STUB_BASE + 0xA0,
         "_Z8dmm_freej": STUB_BASE + 0xB0,
         "sen_dma_transfer": STUB_BASE + 0xC0,
+        "dlopen": STUB_BASE + 0xD0,
+        "pthread_create": STUB_BASE + 0xE0,
+        "pthread_detach": STUB_BASE + 0xF0,
+        "usleep": STUB_BASE + 0x100,
     }
 
     og_exports = load_elf_into_uc(mu, BUILD / "libopengate.so", 0x20000000, stub_map=stubs)
@@ -375,11 +432,13 @@ def run_suite_3():
         "vipt_next": VIPT_POOL_BASE,
         "vipt_res": {},      # res_va -> size
         "vipt_pages": {},    # mapped_page_va -> (res_va, av_file_off)
+        "av_maps": {},       # mapped_va -> (size, av_file_off, len)
         "fail_dma_write_at": None,  # 1-based write count to fail
     }
 
     proc_maps_text = (
-        f"{LIBMPR_BASE:012x}-{LIBMPR_BASE + len(lm_stock):012x} r-xp 00000000 b3:0f 100 /usr/lib/libmpr.so\n"
+        "".join(f"{0x7000000000 + i*0x10000:012x}-{0x7000001000 + i*0x10000:012x} r-xp 00000000 b3:0f {i} /usr/lib/libpad_{i:03d}.so\n" for i in range(90))
+        + f"{LIBMPR_BASE:012x}-{LIBMPR_BASE + len(lm_stock):012x} r-xp 00000000 b3:0f 100 /usr/lib/libmpr.so\n"
         f"{APPFW_BASE:012x}-{APPFW_BASE + 0x3d10000:012x} r-xp 00000000 b3:0f 101 /usr/lib/appFw.so\n"
     ).encode("ascii")
 
@@ -560,10 +619,20 @@ def run_suite_3():
                 state["vipt_pages"][va] = (parent, av_off)
                 state["av_code_writes"] += 1
                 ret_val(va)
-            else:
-                assert x5 == (DMM_PHYS_ADDR & ~0xFFF)
+            elif x5 == (DMM_PHYS_ADDR & ~0xFFF):
                 state["mmaps"] += 1
                 ret_val(DMM_MAP_VA)
+            else:
+                av_off = x5 - AVCAM_PHYS
+                assert 0 <= av_off and av_off + x1 <= len(cam.av), f"Unexpected mmap off={hex(x5)} len={hex(x1)}"
+                va = state["vipt_next"]
+                sz = (x1 + 0xFFF) & ~0xFFF
+                state["vipt_next"] += max(sz, 0x10000)
+                mu.mem_map(va, sz, U.UC_PROT_READ | U.UC_PROT_WRITE)
+                mu.mem_write(va, bytes(cam.av[av_off:av_off + x1]))
+                state["av_maps"][va] = (sz, av_off, x1)
+                state["mmaps"] += 1
+                ret_val(va)
         elif addr == stubs["munmap"]:
             if x0 == DMM_MAP_VA:
                 state["munmaps"] += 1
@@ -573,6 +642,12 @@ def run_suite_3():
                 sz = state["vipt_res"].pop(x0)
                 for pva in [k for k, (par, _) in list(state["vipt_pages"].items()) if par == x0]:
                     state["vipt_pages"].pop(pva, None)
+                mu.mem_unmap(x0, sz)
+                state["munmaps"] += 1
+                ret_val(0)
+            elif x0 in state["av_maps"]:
+                sz, av_off, mlen = state["av_maps"].pop(x0)
+                cam.av[av_off:av_off + mlen] = mu.mem_read(x0, mlen)
                 mu.mem_unmap(x0, sz)
                 state["munmaps"] += 1
                 ret_val(0)

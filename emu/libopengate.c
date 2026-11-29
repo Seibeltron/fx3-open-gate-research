@@ -64,8 +64,11 @@ enum {
 #define MAP_FIXED     0x10
 #define MAP_ANONYMOUS 0x20
 #define MAP_FAILED    ((void *)-1)
+#define RTLD_NOW      2
+#define OG_ORIG_GV_SO "/usr/lib/libInfraGetVersion.so"
 
-/* External libc / libdl symbols provided by im.elf process (hooked in Unicorn) */
+/* External libc / libdl / libpthread symbols provided by im.elf process (hooked in Unicorn) */
+extern void *dlopen(const char *filename, int flags);
 extern void *dlsym(void *handle, const char *symbol);
 extern int open(const char *path, int flags, ...);
 extern int close(int fd);
@@ -76,6 +79,9 @@ extern int fsync(int fd);
 extern int rename(const char *oldpath, const char *newpath);
 extern void *mmap(void *addr, uint64_t length, int prot, int flags, int fd, int64_t offset);
 extern int munmap(void *addr, uint64_t length);
+extern int pthread_create(uint64_t *thread, const void *attr, void *(*start_routine)(void *), void *arg);
+extern int pthread_detach(uint64_t thread);
+extern int usleep(uint32_t usec);
 
 typedef uint64_t (*dmm_alloc_fn)(uint32_t size, uint32_t *out_id);
 typedef void     (*dmm_free_fn)(uint32_t id);
@@ -102,6 +108,9 @@ struct og_ctx {
     uint8_t     *dmm_map;
     uint64_t     libmpr_base;
     uint64_t     appfw_base;
+    uint32_t     cp_cache_line;
+    int          cp_cache_valid;
+    uint8_t      cp_cache[FX3_DMA_LINE];
 };
 
 static uint32_t g_mode = OG_MODE_OFF;
@@ -159,35 +168,47 @@ static uint32_t load_le32(const uint8_t *b) {
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
 }
 
-/* Parse /proc/self/maps to locate offset-0 bases of libmpr.so and appFw.so */
+/* Parse /proc/self/maps (full stream, not just 4KB) to locate offset-0 bases of libmpr.so and appFw.so */
 static int find_module_bases(uint64_t *out_libmpr, uint64_t *out_appfw) {
     int fd = open("/proc/self/maps", O_RDONLY);
     if (fd < 0) return OG_ERR_MAPS;
-    char buf[4096];
-    int64_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return OG_ERR_MAPS;
-    buf[n] = '\0';
 
     *out_libmpr = 0;
     *out_appfw = 0;
-    uint32_t pos = 0;
-    while (pos < (uint32_t)n) {
-        uint32_t end = pos;
-        while (end < (uint32_t)n && buf[end] != '\n') end++;
-        uint32_t llen = end - pos;
-        const char *line = buf + pos;
-        if (str_contains(line, llen, " 00000000 ")) {
-            uint64_t start = parse_hex(line, llen, NULL);
-            if (*out_libmpr == 0 && str_contains(line, llen, "libmpr.so")) {
-                *out_libmpr = start;
-            }
-            if (*out_appfw == 0 && str_contains(line, llen, "appFw.so")) {
-                *out_appfw = start;
+    char buf[4096];
+    char line[512];
+    uint32_t llen = 0;
+    for (;;) {
+        int64_t n = read(fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        for (int64_t i = 0; i < n; i++) {
+            char c = buf[i];
+            if (c == '\n') {
+                if (str_contains(line, llen, " 00000000 ")) {
+                    uint64_t start = parse_hex(line, llen, NULL);
+                    if (*out_libmpr == 0 && str_contains(line, llen, "libmpr.so")) {
+                        *out_libmpr = start;
+                    }
+                    if (*out_appfw == 0 && str_contains(line, llen, "appFw.so")) {
+                        *out_appfw = start;
+                    }
+                }
+                llen = 0;
+                if (*out_libmpr && *out_appfw) {
+                    close(fd);
+                    return OG_OK;
+                }
+            } else if (llen + 1u < sizeof(line)) {
+                line[llen++] = c;
             }
         }
-        pos = end + 1;
     }
+    if (llen > 0 && str_contains(line, llen, " 00000000 ")) {
+        uint64_t start = parse_hex(line, llen, NULL);
+        if (*out_libmpr == 0 && str_contains(line, llen, "libmpr.so")) *out_libmpr = start;
+        if (*out_appfw == 0 && str_contains(line, llen, "appFw.so")) *out_appfw = start;
+    }
+    close(fd);
     return (*out_libmpr && *out_appfw) ? OG_OK : OG_ERR_MAPS;
 }
 
@@ -243,6 +264,8 @@ static int ctx_open(struct og_ctx *ctx) {
     ctx->dmm_map = NULL;
     ctx->libmpr_base = 0;
     ctx->appfw_base = 0;
+    ctx->cp_cache_line = 0;
+    ctx->cp_cache_valid = 0;
 
     if (find_module_bases(&ctx->libmpr_base, &ctx->appfw_base) != OG_OK) {
         return OG_ERR_MAPS;
@@ -295,10 +318,16 @@ static int cp_read(struct og_ctx *ctx, uint32_t cp_addr, uint8_t *out, uint32_t 
         uint32_t loff = cur - line;
         uint32_t chunk = FX3_DMA_LINE - loff;
         if (chunk > len - done) chunk = len - done;
-        if (ctx->sen_dma(0, (uint64_t)line, ctx->dmm_phys, FX3_DMA_LINE) != 0) {
-            return OG_ERR_IO;
+        if (!ctx->cp_cache_valid || ctx->cp_cache_line != line) {
+            if (ctx->sen_dma(0, (uint64_t)line, ctx->dmm_phys, FX3_DMA_LINE) != 0) {
+                ctx->cp_cache_valid = 0;
+                return OG_ERR_IO;
+            }
+            mem_cp(ctx->cp_cache, ctx->dmm_map, FX3_DMA_LINE);
+            ctx->cp_cache_line = line;
+            ctx->cp_cache_valid = 1;
         }
-        mem_cp(out + done, ctx->dmm_map + loff, chunk);
+        mem_cp(out + done, ctx->cp_cache + loff, chunk);
         done += chunk;
     }
     return OG_OK;
@@ -312,14 +341,17 @@ static int cp_write(struct og_ctx *ctx, uint32_t cp_addr, const uint8_t *data, u
         uint32_t loff = cur - line;
         uint32_t chunk = FX3_DMA_LINE - loff;
         if (chunk > len - done) chunk = len - done;
-        /* Read-modify-write whole 64-byte line */
+        /* Read-modify-write whole 64-byte line; invalidate cache before verify read */
         if (ctx->sen_dma(0, (uint64_t)line, ctx->dmm_phys, FX3_DMA_LINE) != 0) {
+            ctx->cp_cache_valid = 0;
             return OG_ERR_IO;
         }
         mem_cp(ctx->dmm_map + loff, data + done, chunk);
         if (ctx->sen_dma(1, ctx->dmm_phys, (uint64_t)line, FX3_DMA_LINE) != 0) {
+            ctx->cp_cache_valid = 0;
             return OG_ERR_IO;
         }
+        ctx->cp_cache_valid = 0;
         done += chunk;
     }
     return OG_OK;
@@ -389,8 +421,17 @@ static int dom_write_verify(struct og_ctx *ctx, uint8_t dom, uint32_t addr, cons
     if (dom == DOM_CP || dom == DOM_CP_STORED) {
         rc = cp_write(ctx, addr, data, len);
     } else if (dom == DOM_AVCAM) {
-        int64_t w = pwrite(ctx->fd_mem, data, len, (int64_t)(FX3_AVCAM_PHYS_BASE + addr));
-        rc = (w == (int64_t)len) ? OG_OK : OG_ERR_IO;
+        /* Write via cached mmap of /dev/mem (matches readcheck.c L19/I19 kernel-coherent path) */
+        uint64_t start = FX3_AVCAM_PHYS_BASE + (uint64_t)addr;
+        uint64_t page = start & ~(FX3_PAGE_SIZE - 1ULL);
+        uint64_t end_p = (start + (uint64_t)len + FX3_PAGE_SIZE - 1ULL) & ~(FX3_PAGE_SIZE - 1ULL);
+        uint64_t map_len = end_p - page;
+        void *m = mmap(NULL, map_len, PROT_READ | PROT_WRITE, MAP_SHARED, ctx->fd_mem, (int64_t)page);
+        if (m == MAP_FAILED) return OG_ERR_MMAP;
+        mem_cp((uint8_t *)m + (start - page), data, len);
+        __asm__ volatile("dsb ish" ::: "memory");
+        munmap(m, map_len);
+        rc = OG_OK;
     } else if (dom == DOM_LIBMPR) {
         int64_t w = pwrite(ctx->fd_self_mem, data, len, (int64_t)(ctx->libmpr_base + addr));
         rc = (w == (int64_t)len) ? OG_OK : OG_ERR_IO;
@@ -532,7 +573,82 @@ static uint32_t resolve_boot_mode(void) {
     return target;
 }
 
-/* Public Sony libIMDB.so slot [161] lifecycle & control ABI */
+/* Public Sony libIMDB.so slot [51] (id=0x32f) passthrough + control ABI.
+ * Live /proc/snsc_boot_time on FX3 7.02 confirmed 32f_GetVersion_res executes at 400.811 ms
+ * on every warm boot, and GetVersion_init executes on every cold boot.
+ * Stock /usr/lib/libInfraGetVersion.so stays untouched on disk and is forwarded 100%.
+ */
+typedef int (*gv_fn)(void);
+static void *g_orig_gv_handle = NULL;
+static volatile int g_worker_active = 0;
+
+static int forward_gv(const char *sym) {
+    if (!g_orig_gv_handle) {
+        g_orig_gv_handle = dlopen(OG_ORIG_GV_SO, RTLD_NOW);
+    }
+    if (!g_orig_gv_handle) return 0;
+    gv_fn fn = (gv_fn)dlsym(g_orig_gv_handle, sym);
+    return fn ? fn() : 0;
+}
+
+static void *og_boot_worker(void *arg) {
+    (void)arg;
+    uint32_t target = resolve_boot_mode();
+    if (target == OG_MODE_OFF && g_mode == OG_MODE_OFF) {
+        g_last_err = OG_OK;
+        __atomic_store_n(&g_worker_active, 0, __ATOMIC_RELEASE);
+        return NULL;
+    }
+    /* Poll up to 8s (32 x 250ms) for appFw.so, libmpr.so, libsencore.so, CP & av-cam to finish resuming */
+    int rc = OG_ERR_MAPS;
+    for (uint32_t attempt = 0; attempt < 32u; attempt++) {
+        rc = reconcile(target);
+        if (rc == OG_OK || rc == OG_ERR_FOREIGN || rc == OG_ERR_ICACHE || rc == OG_ERR_IN_MOVIE) {
+            break;
+        }
+        usleep(250000u);
+    }
+    g_last_err = rc;
+    __atomic_store_n(&g_worker_active, 0, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static void og_spawn_boot_worker(void) {
+    if (__atomic_exchange_n(&g_worker_active, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+    uint64_t tid = 0;
+    if (pthread_create(&tid, NULL, og_boot_worker, NULL) == 0) {
+        pthread_detach(tid);
+    } else {
+        __atomic_store_n(&g_worker_active, 0, __ATOMIC_RELEASE);
+    }
+}
+
+__attribute__((visibility("default")))
+int GetVersion_init(void) {
+    int rc = forward_gv("GetVersion_init");
+    og_spawn_boot_worker();
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int GetVersion_res(void) {
+    int rc = forward_gv("GetVersion_res");
+    og_spawn_boot_worker();
+    return rc;
+}
+
+__attribute__((visibility("default")))
+int GetVersion_sus(void) {
+    return forward_gv("GetVersion_sus");
+}
+
+__attribute__((visibility("default")))
+int GetVersion_exit(void) {
+    return forward_gv("GetVersion_exit");
+}
+
 __attribute__((visibility("default")))
 int og_init(void) {
     uint32_t target = resolve_boot_mode();

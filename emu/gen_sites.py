@@ -3,11 +3,11 @@
 plus our hardware-verified avdec32_fx3_v1 in-camera 3:2 playback fix, verifying every stock
 byte against unpacked Sony ILME-FX3 7.02 firmware images.
 Also builds a non-destructive patched copy of libIMDB.so registering libopengate.so in
-hardware-proven active boot slot [161] (libtestcmd_scn.so).
+hardware-proven active cold+warm boot slot [51] (id=0x32f, libInfraGetVersion.so passthrough).
 """
 import hashlib
-import os
 import json
+import os
 import struct
 from pathlib import Path
 
@@ -257,12 +257,12 @@ def main():
     }
     (OUT / "fx3_sites_manifest.json").write_text(json.dumps(summary, indent=2))
 
-    # Build non-destructive patched libIMDB.so replacing hardware-proven active slot [161] (libtestcmd_scn.so)
+    # Build non-destructive patched libIMDB.so hooking hardware-proven live cold+warm boot slot [51]
+    # (id=0x32f, libInfraGetVersion.so — confirmed live in /proc/snsc_boot_time at 400.811 ms).
+    # Keeps GetVersion_{init,exit,sus,res} symbol names intact so libopengate.so forwards 100% to stock.
     patched = bytearray(imdb_img)
     replacements = [
-        (b"libtestcmd_scn.so\x00", b"libopengate.so\x00"),
-        (b"testcmd_scn_init\x00", b"og_init\x00"),
-        (b"testcmd_scn_exit\x00", b"og_exit\x00"),
+        (b"libInfraGetVersion.so\x00", b"libopengate.so\x00"),
     ]
     for old_s, new_s in replacements:
         assert len(new_s) <= len(old_s)
@@ -280,7 +280,7 @@ def main():
     print(f"Verified all file-backed sites/guards against unpacked FX3 7.02 binaries.")
     print(f"Generated {OUT / 'fx3_sites.h'}: {len(guard_rows)} guards, {len(site_rows)} sites ({len(pool):,} B pool)")
     print(f"Changed bytes by step: {by_step}")
-    print(f"Generated {OUT / 'libIMDB_patched.so'} slot [161] ({len(patched):,} B, sha256={sha256(bytes(patched))[:16]}...)")
+    print(f"Generated {OUT / 'libIMDB_patched.so'} slot [51] id=0x32f ({len(patched):,} B, sha256={sha256(bytes(patched))[:16]}...)")
 
 
 if __name__ == "__main__":
