@@ -1,0 +1,188 @@
+# Sony ILME-FX3 (Ver. 7.02) — Offline Firmware Architecture Map
+
+Read-only structural analysis of Sony's official ILME-FX3 Ver. 7.02 `BODYDATA.DAT` (SHA-256 `f040affe234a8b6ec996ba616108c0014573f3cf28deb8b442fd0be091cac854`, 811,876,768 bytes), unpacked with `DavidBuchanan314/fwtool.py` (`a7iv` branch) to assess porting a persistent in-camera open-gate module (modeled on `leogenot/sony-a7m4-custom-firmware-open-gate` + `ArcaneLantern/fx3-open-gate-test`).
+
+No files on any camera were touched; no flashable package or updater bypass was generated.
+
+---
+
+## 1. Package Identity (`unpacked/config.yaml`)
+
+- **Model ID:** `0x91030080` (`ILME-FX3`)
+- **Version:** `7.02` (Region `0`)
+- **Encryption:** `CXD90057_k8` (BIONZ XR SoC family, shared with ILCE-7M4 / ILCE-7SM3)
+- **USB PIDs:** Normal `054C:{0448, 047D, 0D15, 0D16, 0D19, 0D1A, 0DA0, 0DA1, 0F4B}`, Updater `054C:03E2`
+
+---
+
+## 2. eMMC Partition Layout (`0300_partconf/partinf.conf` & `0700_part_image/dev`)
+
+| Partition | Size (conf) | Image in 7.02 | FS / Format | Mountpoint | Role |
+| --- | ---: | ---: | --- | --- | --- |
+| `/dev/nflasha1` | 23.94 MiB | *(not in `0700_part_image`)* | FAT + initrd | — | On-camera Updater (`SYSTEM (Updater)`) |
+| `/dev/nflasha2` | 20 MiB | — | vfat (rw) | `/setting` | Persistent settings (`DmmCfg.bin`, ideal home for `/setting/open_gate.dat`) |
+| `/dev/nflasha3` | 75 MiB | 30 MiB | FAT12 | `/system` | `vmlinux.bin` (6.6 MB), `initrd.img` (5.2 MB), `av-cam.bin` (13.35 MB) |
+| `/dev/nflasha4` | 12 MiB | — | raw | — | MPR Flash Backup |
+| `/dev/nflasha5` | 300 MiB | 199 MiB | `WBI2` | — | Warm Boot Image (hibernation snapshot) |
+| `/dev/nflasha6` | 25 MiB | — | — | — | Jiritsu service partition |
+| `/dev/nflasha7` | 16 MiB | 5.0 MiB | ext2 (ro, 0.32 MB free) | `/rootfs` | `sbin/init`, `sbin/init2`, `sbin/initrc/*` |
+| `/dev/nflasha8` | 64 MiB | 21 MiB | FAT12 | `/cp` | `cpapp-b.bin` (15.98 MB), `DmmCfg.bin` (43.3 KB), `cpImg.dat`, `loader_spi.bin` |
+| `/dev/nflasha10` | 12 MiB | — | vfat (rw) | `/tmp`, `/etc`, `/var` | Work partition |
+| `/dev/nflasha11` | 500 MiB | — | vfat (rw) | `/log` | Logs |
+| `/dev/nflasha12` | 40 MiB | — | vfat (rw) | `/cert` | Network / certs |
+| `/dev/nflasha15` | 500 MiB | 458 MiB | ext2 (ro, **23.99 MB free**) | `/usr` | `lib/appFw.so`, `lib/libsencore.so`, `lib/libmpr.so`, `lib/libJiritsu.so`, `bin/bootin.elf`, `share/app/string_*.uxc` |
+
+`0701_part_image_sum/part_image.sum` records per-partition CRC32 + byte sizes for `nflasha3`, `nflasha5`, `nflasha7`, `nflasha8`, and `nflasha15`.
+
+---
+
+## 3. Cross-Check Against `ArcaneLantern/fx3-open-gate-test`
+
+All pinned FX3 7.02 targets in `fx3_expected.json` match the unpacked firmware byte-for-byte:
+
+| Artifact | Path in 7.02 | SHA-256 (prefix) | Status |
+| --- | --- | --- | --- |
+| `libmpr.so` | `nflasha15/lib/libmpr.so` | `9aeef3b9edb3d011…` | **MATCH** |
+| `libsencore.so` | `nflasha15/lib/libsencore.so` | `a2907111c4a22314…` | **MATCH** |
+| `libJiritsu.so` | `nflasha15/lib/libJiritsu.so` | `bdef58b24a3b67b4…` | **MATCH** |
+| `cpapp-b.bin` (4 ID pages) | `nflasha8/cpapp-b.bin` (load base `0x108000`) | `0x128000`, `0x4a8000`, `0x857000`, `0xaeb000` | **4/4 MATCH** |
+| `DmmCfg.bin` raw buffer | `nflasha8/DmmCfg.bin` @ `0x7f8c` | `0x1a93000` / `0x1a92d00` (~27.86 MB) | **Verified** (no `DmmCfg.bin` edit needed!) |
+
+---
+
+## 4. Runtime & `appFw.so` Structure (Compared to A7 IV Blueprint)
+
+### Boot & Launch Chain
+1. `nflasha7/sbin/init` mounts `/proc`, runs `insmod_drv1` (`dma330.ko`, `crypt-emmc.ko`, `emmc.ko`), aliases `/dev/cnflasha*` → `/dev/nflasha*`, pivots to `/rootfs`, and execs `/sbin/init2`.
+2. `sbin/init2` mounts `/setting`, `/system`, `/cp`, `/usr` (`nflasha15` ext2 ro), runs `insmod_drv2` (`dmm.ko DmmConfig=/setting/DmmCfg.bin`, `pciedma.ko`, `usbg_sen.ko`, `codec_drv.ko`, etc.), and launches `/usr/bin/bootin.elf &`.
+3. `libIMDB.so` loads `appFw.so` into the camera application process alongside `libsencore.so` and `libmpr.so`.
+
+### Key Symbols for In-Camera RAM Patching (`libsencore.so`)
+The exact three symbols used by A7 IV's in-camera open-gate module (`og_mem.c`, via `dlsym(0, ...)`) exist in FX3 7.02's `libsencore.so`:
+- `_Z9dmm_allocjPj` @ `0xecd0`
+- `_Z8dmm_freej` @ `0xeed4`
+- `sen_dma_transfer` @ `0x13c24`
+
+### `appFw.so` ELF64 AArch64 Layout
+- **File size:** `79,015,712` bytes (`0x4b5af20`)
+- **`dlsym` PLT / GOT:** PLT VA `0x1592cc0`, GOT `0x47cc9f0` (FX3 equivalent of A7 IV's `0x17166a0`)
+- **Program headers:** 6 entries at `e_phoff = 0x40`
+  - `PH[0]` `LOAD R-X`: file `0x00000000..0x03d0f79d` (`.text` `0x01594680..0x02f88bc8`, `.rodata` `0x02f88be0..0x03d0957a`)
+  - `PH[1]` `LOAD RW-`: file `0x03d10000..0x04b5a730`, VA `0x03d20000..0x09dc5778` (`.data` + `.bss` `0x0525b048`)
+  - `PH[2]` `DYNAMIC`, `PH[3]` `GNU_EH_FRAME`, `PH[4]` `GNU_STACK`, `PH[5]` `GNU_RELRO`
+- **No pre-existing 50 KB code cave:** Only a 2,147-byte (`0x863`) zero alignment gap exists between `PH[0]` and `PH[1]`. (A7 IV's `sony-a7m4-custom-firmware-open-gate` used a 50 KB gap only because Erlla's base CFW had already relocated `e_phoff` to EOF and appended extra `PT_LOAD` segments.)
+- **Notable FX3 `appFw.so` symbols/strings:** `N5model28sequence_set_de_squeeze_dispE`, `extern_BKID_APP_EXTERN_DE_SQUEEZE_DISP`, `set_param_anamo_desqueeze_scale_msg`, `FACTOR_DCI4K_24_00P_FOR_MOVIE_RECMODE`, `No30_FileFormat` / `No46_FileFormat`, `No43_CineEIBaseISO`, `GetMediaInfo`.
+- **Menu string banks (`uxc\x07`, UTF-8):** `102` files in `nflasha15/share/app/string_*.uxc` (34 languages × 3 layout variants: base, `_f`, `_g`). Entries prefix UTF-8 text with a 32-bit little-endian tag `0x1e_XX_YYYY`; `appFw.so` references the same string by swapping the top byte `0x1e` → **`0x02`** (`0x02_XX_YYYY`).
+- **Single exported `.dynsym`:** `Application_System_Init` @ `0x016efb90` (264 B); loaded by `libIMDB.so` (`BIZ_Init`, `BIZ_Suspend`, `BIZ_Resume`).
+
+### Shooting-Screen Presenter Registration Hooks (FX3 7.02 `appFw.so`)
+Located via `.rela.dyn` pointers into the 2,480 `No<N>_*` widget-name pool (`0x031034f9..0x0311efc3`, 88-byte widget records) traced back through `.got` `ADRP+LDR` loads. All three are identical compiler-generated presenter registration functions with indirect `BLR x2` at `+0x50` (direct FX3 counterparts to A7 IV's `0x1ddab68` / `0x1e56b2c` hooks):
+
+| Presenter | Widget Table VA | Widgets | GOT Slot | Function Entry | `BLR x2` Hook VA |
+| --- | --- | ---: | --- | --- | --- |
+| Presenter A (`No1008_Background..No1429_ConditionGroupicon`) | `0x044af468` | 290 | `0x047a3e58` | `0x01e6ae48` | `0x01e6ae98` |
+| Presenter B (`No506_MarkerDisplay..No746_DuringimagewriteforSlot`) | `0x044216a0` | 226 | `0x0473eb60` | `0x01e7a554` | `0x01e7a5a4` |
+| Presenter C (`No74_FocusMap..No34_tp_gauge...`) | `0x044ac4f8` | 99 | `0x04764cb0` | `0x01e6d900` | `0x01e6d950` |
+
+### System Mode Getter (`native_mode` Equivalent, Still vs Movie)
+- **Function VA:** `0x0293019c` (5 instructions: `ADRP x0, 0x0821c000; MOV x1, #0xa858; ADD x0, x0, #0x538; ADD x0, x0, x1; RET`)
+- **Returned address:** `0x08226d90` (`global_state 0x0821c538 + 0xa858`), `const volatile uint32_t *`
+- **Verified call profile:** 447 total callers across `appFw.so`; direct `LDR wR, [x0]; CMP wR, #imm` checks match Sony's confirmed system-mode enum: **`3` = Movie** (41 hits), **`2` = Stills** (26 hits), **`4` = Playback** (24 hits), `5` (24 hits), `1` (8 hits).
+- **Additional verified UI/layout anchors:** `process_input_event` (`0x030fa123`), `presenter_controller_manager` (`0x030d5f3a`), `EVENT_INPUT_KEY_TACT_CUSTOM3_ON` (`0x03c352ae`), `vdf_set_yuv_layout` (`0x0391668f`).
+
+### Menu Groups, Item & Option Tables (FX3 7.02 `appFw.so`)
+- **Menu group table (`0x03d20000..0x03d40000`, 60 groups, stride `0x1f0` = 496 B):** 16-byte header `{u32 gid, u32 title_sid, u32 count, u32 0}` followed by **20 slots** of `{u64 mid, u64 leaf_ptr, u64 page_ptr}`:
+  - **`Shooting > Media`** (`gid=1`, `title=0x02006252`) @ **`0x03d279b8`** (`4/20` used; remaining **16 slots / 384 B all zero**):
+    - `[0]` `mid=138` (`Format`, `leaf=0x0431aa08`)
+    - `[1]` `mid=139` *(Rec. Media Settings, `page=0x043b1ac0`)*
+    - `[2]` `mid=143` (`Recover Image DB`, `leaf=0x0434a950`)
+    - `[3]` `mid=144` (`Display Media Info.`, `leaf=0x043641c0`)
+  - **`Shooting > Shutter/Silent`** (`gid=14`, `title=0x02006295`) @ **`0x03d292f8`** (`17/20` used): `mid=310` (`Shutter Mode`), `mid=311` (`Shutter Speed`), `mid=312` (`Angle`), `mid=316` (`Auto Slow Shutter`).
+  - **`Setup > Display Option`** (`gid=53`, `title=0x0200628c`) @ **`0x03d30f38`** (`12/20` used; 8 zero slots free): `mid=799..810`, including `mid=803` (`Display LUT`, `leaf=0x0431dc80`) and `mid=804` (`De-Squeeze Display`, `leaf=0x0433ada0`).
+- **Flat `mid` → item pointer lookup table:** Base **`0x0480be08`** (`slot = 0x0480be08 + mid * 8`), verified for `mid=310` (`0x0480c7b8`), `mid=803` (`0x0480d720`), `mid=804` (`0x0480d728`), `mid=805` (`0x0480d730`).
+- **Menu item descriptor records:** Stride **`0xa0`** bytes (`+0x00` title string ID, `+0x0c` help string ID, `+0x34` option count, `+0x38` option array pointer, `+0x50`/`+0x58` callback pointers):
+  - **Shutter Mode** (`mid=310 / 0x136`): record @ `0x0432a000`, title `0x021c7c7c`, 2 options @ `0x0432ccb8`, callbacks `0x01e34b14` / `0x01e1baa8`.
+  - **De-Squeeze Display** (`mid=804 / 0x324`): record @ `0x0433ada0`, title `0x021c7aba`, 5 options @ `0x0433f740`, callbacks `0x01e34b14` / `0x01e01210`.
+- **Menu option descriptor records:** Stride **`0x98`** bytes per option. Verified De-Squeeze Display options @ `0x0433f740`:
+  - `opt[0]` (`0x0433f740`): id `0x954` → `"Off"` (`0x021c63aa`)
+  - `opt[1]` (`0x0433f7d8`): id `0x955` → `"1.3x"` (`0x021c6253`)
+  - `opt[2]` (`0x0433f870`): id `0x956` → `"2.0x"` (`0x021c674c`)
+  - `opt[3]` (`0x0433f908`): id `0x957` → `"1.5x"` (`0x021c7d0a`)
+  - `opt[4]` (`0x0433f9a0`): id `0x958` → `"1.6x"` (`0x021c7d09`)
+
+### Warm Boot Image (`nflasha5`, `WBI2`, 209 MB) — Mechanism Solved
+Direct scan of `nflasha5` confirmed uncompressed RAM pages captured **after** `appFw.so`, `libsencore.so`, and `libmpr.so` are already loaded (`BIZ_Init`, `BIZ_Suspend`, `BIZ_Resume`, `Application_System_Init`, `/usr/lib/appFw.so` `link_map`, and `appFw.so` `.dynstr` appear inside `nflasha5`).
+- **How CXD90057 CFW handles it (verified in `Erlla/sony-a7m4-custom-firmware` `a7m4/firmware.py`):** Changing `nflasha5`'s 4-byte magic from **`WBI2` → `WBI3`** cleanly invalidates the Warm Boot snapshot so `vmlinux.bin` skips hibernation restore and cold-boots straight from `nflasha15/lib/appFw.so`—ensuring any extended `PT_LOAD` segments or `DT_NEEDED` libraries load cleanly every boot without stale VMA/link_map mismatches.
+
+---
+
+## 5. Summary: Offline Map Complete — What Remains Before Hardware
+
+Every offline architectural anchor needed to design an A7 IV-style in-camera open-gate module for FX3 7.02 is now mapped:
+- **RAM-patch primitives (`libsencore.so`):** `_Z9dmm_allocjPj` (`0xecd0`), `_Z8dmm_freej` (`0xeed4`), `sen_dma_transfer` (`0x13c24`), plus `appFw.so` `dlsym` PLT (`0x1592cc0`) and verified `DmmCfg.bin` raw buffer (27.86 MB, no edit needed).
+- **Lifecycle & mode hooks (`appFw.so`):** Shooting-screen presenter registration `BLR x2` hooks (`0x01e6ae98`, `0x01e7a5a4`, `0x01e6d950`) and system-mode getter `0x0293019c` (`*ptr == 3` Movie, `2` Stills, `4` Playback).
+- **Menu insertion & persistence:** `Shooting > Media` (`0x03d279b8`, 16 free slots) or `Setup > Display Option` (`0x03d30f38`, 8 free slots), flat `mid` table (`0x0480be08`), `uxc\x07` string banks (`0x1e` → `0x02`), `/setting` rw vfat (`nflasha2`), and `nflasha5` `WBI2` → `WBI3` cold-boot switch.
+
+**Real-hardware prerequisites before any persistent flash work:**
+1. **Run Arcane Lantern's RAM-only kit (`a3049e6`) on your physical FX3 7.02 first** — **DONE (2026-11-26):** Confirmed working end-to-end on physical ILME-FX3 7.02 from macOS arm64 (XAVC HS 4K 24p + XAVC S-I 4K 24p All-Intra 228.8 Mbps, native 3:2 in DaVinci Resolve with `L19 v2` headers, 3:2 rear LCD).
+2. **Hardware recovery net first:** Nobody has publicly verified David Buchanan's CXD90057 Sony 15-pin Multi-port UART + RP2040-Zero recovery payload on an FX3 yet. Do **not** flash `nflasha1` or `nflasha15` until full eMMC backup & recovery is confirmed on FX3 hardware.
+
+---
+
+## 6. REA Native Dissection — Best Permanent Integration Points (FX3 7.02)
+
+Dissected with REA (Ghidra 12.1.4 headless + `objdump`) across `libIMDB.so`, `im.elf`, `libsencore.so`, `libOnDemandLoader.so`, `libmpr.so`, and `appFw.so`.
+
+### Observed Binary Evidence
+- **`libIMDB.so` (70 KB, `ev_e5089b42e424e26d10a44ee1d67ddbe99d307d51333fdedf8b569190153e1570`):** Sony's Initialization Module DataBase. `IMDB_get_entries()` returns a static table at `0x11ce38` of **224** `0x48`-byte module descriptors (`IMDB_find_entry`, `IMDB_find_target_bit`), listing every shared library loaded into the camera process alongside its `init`, `exit`, `suspend`, `resume`, `inact`, and `act` symbol names—including `[81] libmpr.so`, `[141] libBizInitializer.so` (`BIZ_Init`, `BIZ_Suspend`, `BIZ_Resume`), `[143] appFw.so` (`Application_System_Init`), and unused sample/stress entries `[221]..[223]` (`libIMStress.so`, `libIMStress2.so`, `libIMSample.so`).
+- **`im.elf` (40 KB, `ev_eec6f263fb32da5e0a5047b72f89adfdb7f8417103ce57e27f6283d1cbadf5ee`):** Single-process shared-library host. Functions `0x405e24` / `0x405f5c` iterate `libIMDB.so` entries, `dlopen` each `.so` into `im.elf`, and call its `init` symbol (`+0x18`); `0x4055f8` dispatches `suspend`/`resume` callbacks via `dlsym`. Thus `appFw.so`, `libsencore.so`, and `libmpr.so` all share one address space inside `im.elf`.
+- **`libsencore.so` (368 KB, `ev_5ec09e07fbf13a3886d4fba9bf4aded4cf416fab0caade88e0f937f084006017`):**
+  - `dmm_alloc(size, &id)` (`0x10ecd0`) / `dmm_free(id)` (`0x10eed4`) allocate/release contiguous DMM physical buffers via OSAL message queue `0x61003c`.
+  - `sen_dma_transfer(dir, src, dst, size)` (`0x113c24`) calls `sen_control_cache_cp()` and executes `ioctl(open("/dev/pcidma", O_RDWR), 0x40185001, &req)` for cache-coherent coprocessor RAM transfers.
+- **`appFw.so` presenter & menu callbacks (`objdump`):**
+  - `0x01e6ae48` and `0x01e7a554` are **per-widget loops** (indirect `BLR x2` runs per widget), **not** one-shot presenter constructors—hooking inside those loops without an idempotency guard would fire hundreds of times per screen draw.
+  - `0x01e01210` (De-Squeeze Display `+0x58` callback) is confirmed to be the **menu-item getter** (`lock(0x2aa1ea8)` → `val = *get_field(0x293a300)` → `unlock(0x2aa1ab4)` → `return w0`).
+- **`libmpr.so` MP4 header sites (`objdump`):** `0x21ff3c` and `0x220074` are hardcoded `mov w6, #0x870` (2160) / `mov w7, #0xf00` (3840) immediates inside the MP4 header writer (patched in RAM by `L19 v2` to `mov w6, #0xa00` = 2560).
+
+### Architectural Comparison — Where to Make Open Gate Permanent
+
+| Strategy | Touched Partitions | Pros | Cons / Risks |
+| --- | --- | --- | --- |
+| **1. `libIMDB.so` Native Plugin (`/usr/lib/libopengate.so`) + Menu Hook** *(Best FX3 architecture)* | `nflasha15` (new `/usr/lib/libopengate.so` + 1 entry in 70 KB `libIMDB.so` + menu pointers in `appFw.so`) + `nflasha5` (`WBI2`→`WBI3`) | **Zero 75 MB `appFw.so` ELF PHDR relocation.** Standard AArch64 `.so` loaded cleanly by Sony's own `im.elf` with native `init` + `resume` lifecycle hooks and direct `libsencore.so` linking. Keeps `cpapp-b.bin`, `av-cam.bin`, `libmpr.so` 100% stock on disk; menu toggle cleanly restores 16:9 / 60p / 120p. | Still requires verified FX3 Fastboot recovery before flashing `nflasha15` + `nflasha5`, plus mapping exact `appFw.so` menu setter/commit/disabled hooks (or running headless from `/setting/open_gate.dat` initially). |
+| **2. `appFw.so` Appended `PT_LOAD` Module (A7 IV `leogenot` model)** | `nflasha15` (`appFw.so` PHDR relocation + string banks) + `nflasha5` (`WBI2`→`WBI3`) | Proven on A7 IV (`beta-0.2`); single-file `appFw.so` self-contained. | Harder on stock FX3 than A7 IV because stock FX3 `appFw.so` has no pre-existing 50 KB code cave; requires relocating `e_phoff` to EOF on a 75 MB binary. |
+| **3. Static Binary Patch (`cpapp-b.bin` + `av-cam.bin` + `libmpr.so`)** | `nflasha8`, `nflasha3`, `nflasha15` | No runtime reconciler needed; works even without `WBI2` change. | **Not recommended:** Permanently breaks 4K 60p/120p (crashes on 60p) and locks rear LCD to 3:2 with no menu Off switch; touches 3 partitions including `/cp` and `/system`. |
+
+### Live FX3 Dump Cross-Check (2026-11-26, `CT6_20261126T154750Z_fx3_dump`)
+Cross-referencing the live FX3 7.02 `/proc/self/status`, `/proc/self/maps`, and `/sys/module/liro/parameters/*` against `libIMDB.so` and REA Ghidra (`ev_65303b5a864ad74ae4add442a6caf1019d7539207317c14ebf7321f3b6432221`):
+- **Single-process proof:** `im.elf` (`Pid 531`, `Uid 0`) maps `appFw.so` (`7f4388f000`), `libmpr.so` (`7f525d5000`), `libJiritsu.so` (`7f714c4000`), `libsencore.so` (`7f7471d000`), and `libIMDB.so` (`7f7bb8a000`) in the same address space (121 unique `.so`s loaded).
+- **Slot `[223]` (`libIMSample.so`) is NOT loaded on normal boot**, whereas **slot `[161]` (`libtestcmd_scn.so`, 10 KB, `h0=0x20000002`, `prio=0xff`) IS always loaded right after `appFw.so` (`[143]`)**.
+- **REA decompilation of `libtestcmd_scn.so` (`ev_65303b5a…`):** Pure factory-test scenario runner (`testcmd_scn_init` @ `0x1010cc` spawns one idle thread blocking on OSAL queue `0xdc0292`, `dlopen`ing `/usr/scenario/<name>.so:scenario_run()` only on factory test messages). That makes slot `[161]` (`libtestcmd_scn.so`) a **hardware-proven active boot hook** that runs after `appFw.so`, `libsencore.so`, and `libmpr.so` are all loaded—no guessing `libIMDB.so` priority masks!
+- **`appFw.so` live executable tail:** `7f4388f000–7f4759f000 r-xp` confirms the 2,147-byte zero tail (`0x03d0f79d..0x03d10000`) is mapped executable in RAM (usable for safe, volatile RAM-only hooks like A7S III's `lcdcycle_s3` without touching flash).
+- **`liro` parameters:** `/sys/module/liro/parameters/adr = 17196646400` (`0x401000000`) confirms `liro` is the `av-cam.bin` loader/resume module (`load=0`, `liro_resume_async=0`).
+
+### `P29` (`avdec8k_fx3_v1`) Physical Test & Playback Bottleneck Trace (2026-11-29)
+- **Physical test (`CT6_20261129T163933Z_fx3_P29`):** First hardware run of `P29` on FX3 7.02 (`CTR_EL0 0x84448004`, VIPT I-cache, 4× Cortex-A35 `0xd04` rev 2). All 4 code sites (`0x218ab4`, `0x218ac0`, `0x218b30`, `0x218b3c`) + data site (`0xbf8e70`) applied and verified cleanly (`OUTCOME: DONE`).
+- **Observed behavior:** 16:9 playback works normally; **both** 3:2 XAVC HS 4K (HEVC 4:2:0) and 3:2 XAVC S-I 4K (H.264 4:2:2) broke past `"Unable to display"`, displayed the **full 3:2 frame** for a couple of frames, then stopped with `"Movie error. Cannot play back."` Camera remained completely responsive afterward.
+- **Root-cause trace in `av-cam.bin` + `DmmCfg.bin`:**
+  - `dec/imola_dec_state.cpp` (`0x238180`, `0x23824c`, `0x2385c0`, `0x23bab8`) picks decoded YC output buffer DMM ID by `width * height`: `<= 2048×1080` → `0x36a` (20 bufs), `<= 4096×2160` (`8,847,360`) → `0x369` (15 bufs; FX3 `DmmCfg.bin` has **4** Main + **8** Coproc = 12 units × `13,271,040 B`), **`> 4096×2160` (`3840×2560 = 9,830,400`) → `0x498`** (`max_bufs = 8`, `key 0x5f2`).
+  - FX3 7.02 `DmmCfg.bin` only defines **`1` unit** (`30,824,400 B` in `0x663`, which is `53,084,160 B` total) of `0x498` on Main + **`2` units** (`53,084,160 B`) on Coproc = **`3` units total**.
+  - Same `> 4096×2160` threshold in `vdt_flow_pcie_read_image.cpp` (`0x1c6610..0x1c6644`) switches from `0x488` (`7` units × `13.27 MB` across `0x662`+`0x7fa`) to **`0x489`** (`key 0x5e2`, **only `2` units** × `30.82 MB`).
+  - Reported cleanly to [ArcaneLantern/fx3-open-gate-test#5](https://github.com/ArcaneLantern/fx3-open-gate-test/issues/5#issuecomment-7259256573).
+- **Hardware-Verified Fix (`avdec32_fx3_v1`, `CT6_20261129T172923Z_fx3_avdec32_apply`):**
+  - Added 7 ARM64 instruction patches across 5 `av-cam.bin` code pages on top of `P29` (`playback_fix/build_and_emu.py`, 6/6 Unicorn + 5/5 ELF E2E PASS):
+    - `0x21a2c8`: `0x321f0be8` → `0x528001a8` (`OutputFormat` 14→13, 10-bit EBC `5/4` = `12,288,000 B` for `3840×2560`; 8-bit `10` untouched)
+    - `0x23d878`: `0xaa1703e0` → `0x14000017` (`PLAY_PROPERTY_NOTIFY` `b 0x23d8d4`, 10-bit `ycCompress = 5`; 8-bit `6` untouched)
+    - `0x2381a0`, `0x238264`, `0x2385ec`, `0x23bad0`: `add w*, w*, #1620, lsl #12` → `#1920, lsl #12` (`8,847,361` → `10,076,161`, keeps `3840×2560` in `0x369` 12 units × `13.27 MB`)
+    - `0x1c6628`: `add w9, w10, #1620, lsl #12` → `#1920, lsl #12` (`vdt_flow_pcie_read_image` keeps `3840×2560` in `0x488` 7 units × `13.27 MB`)
+  - **Result on physical ILME-FX3 7.02:** Both **3840×2560 XAVC HS 4K (10-bit HEVC)** and **3840×2560 XAVC S-I 4K (10-bit All-Intra 4:2:2)** play back in-camera in full 3:2! Ordinary 16:9 clips also play normally. (Independent of open-gate recording steps `L5`/`L16`/`L19`/`S16`/`I19`, which have zero site overlap.)
+- **Permanent-Plugin Prototype v2 (`emu/libopengate.c` → `emu/build/libopengate.so` 46 KB + `emu/build/libIMDB_patched.so` slot `[161]`):**
+  - Switched `libIMDB_patched.so` from unused slot `[223]` to hardware-proven active boot slot `[161]` (`libtestcmd_scn.so` → `libopengate.so`, `mod_id=0xdc`).
+  - Integrated all 598 sites (38 guards): `L5 + L16 + L19v2 + S16 + I19` + `avdec32_fx3_v1` (11 `av-cam.bin` code words via VIPT color-aligned `mmap` + `dc cvau`/`ic ivau` + `0xbf8e70`).
+  - Added 3 modes (`OFF=0`, `OPEN_GATE_4K=1`, `PLAYBACK_ONLY=2` for stock 60p/120p/S&Q shooting + 3:2 playback) and SD-card/`/setting` boot overrides (`OPENGATE.OFF` > `OPENGATE.PB` > `OPENGATE.ON`).
+  - **15/15 Unicorn AArch64 checks PASS** (`emu/run_fx3_emu.py`) against real FX3 7.02 `im.elf`, `libIMDB_patched.so`, `appFw.so`, `cpapp-b.bin`, `av-cam.bin`, `libmpr.so`. **Still do NOT flash until physical UART/eMMC recovery hardware is proven.**
+
+### Remaining Static/Runtime Unknowns (Explicit Boundaries)
+- `libmpr.so` (3.4 MB) exceeded the 60 s headless Ghidra auto-analysis timeout; its MP4 header sites were verified via `objdump`, while full decompilation of its playback allocation path (`P29/P30`) remains deferred.
+- `appFw.so`'s exact menu-item **disabled-check** dispatcher (counterpart to A7 IV's `0x1c14e6c`) and **menu setter/commit** callback slots on `0xa0`-byte records have not yet been traced via full Ghidra decompilation (75 MB binary).
+- Exact boot-time ordering between `im.elf`'s `libIMDB.so` `init`/`resume` callbacks and coprocessor (`cpapp-b.bin`) readiness is inferred from `libIMDB.so` order (`[81]`..`[143]`..`[223]`) and would need one runtime check on hardware once a recovery cable exists.
+

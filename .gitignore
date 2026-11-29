@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+unpacked/
+emu/build/
+out/
+*.so
+*.bin
+*.DAT
+expected_ad_*.h
+readcheck_avdec32.c
+.DS_Store
