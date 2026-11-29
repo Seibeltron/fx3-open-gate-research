@@ -39,7 +39,8 @@ enum {
 #define FX3_APPFW_NATIVE_MODE_OFF 0x0293019cULL
 #define FX3_SYSMODE_MOVIE         3u
 #define FX3_KEY_CUSTOM1           0x000000a7   /* UIBIZ_KEY_TACT_CUSTOM (C1) in appFw.so 0x2f8f8d8 */
-#define FX3_TALLY_MSG_ID          0x905d0046u  /* FX3 red Tally lamp IPC in appFw.so 0x2e488e0 */
+#define FX3_KEY_SUB_ANY           0x7ffffffeu  /* Wildcard sub_key_code (appFw.so 0x2e4cb3c) */
+#define OG_C1_EVENT_TAG           1u
 #define OG_C1_POLL_US             100000u      /* 100 ms poll interval */
 #define OG_C1_HOLD_TICKS          15u          /* 1.5 s continuous hold required */
 #define FX3_AVCAM_PHYS_BASE       0x401000000ULL
@@ -87,15 +88,36 @@ extern int pthread_create(uint64_t *thread, const void *attr, void *(*start_rout
 extern int pthread_detach(uint64_t thread);
 extern int usleep(uint32_t usec);
 
+struct og_indctr_state {
+    int32_t on;
+    int32_t ptn;
+    int32_t kind;
+    char    str[8];
+};
+
+struct og_input_key_list {
+    uint32_t key_code;
+    uint32_t event_id;
+    uint32_t sub_code;
+};
+
+struct og_input_event {
+    uint32_t event_id;
+    uint32_t reserved;
+    uint32_t status;
+};
+
 typedef uint64_t (*dmm_alloc_fn)(uint32_t size, uint32_t *out_id);
 typedef void     (*dmm_free_fn)(uint32_t id);
 typedef uint32_t (*sen_dma_fn)(uint32_t dir, uint64_t src, uint64_t dst, uint32_t size);
 typedef const volatile uint32_t *(*native_mode_fn)(void);
-typedef void    *(*infra_input_inst_fn)(void);
+typedef void    *(*get_inst_fn)(void);
+typedef void     (*rel_inst_fn)(void);
 typedef int      (*infra_input_key_fn)(void *inst, int key_code, uint32_t *out_data5);
-typedef int      (*osal_valloc_msg_fn)(uint32_t qid, void **out_msg, uint32_t size, uint32_t flags);
-typedef int      (*osal_snd_msg_fn)(uint32_t qid, void *msg);
-typedef int      (*osal_free_msg_fn)(uint32_t qid, void *msg);
+typedef void     (*infra_input_cb_fn)(int cb_id, const struct og_input_event *ev);
+typedef int      (*infra_input_set_cb_fn)(void *inst, int *out_cb_id, infra_input_cb_fn cb);
+typedef int      (*infra_input_set_list_fn)(void *inst, int cb_id, const struct og_input_key_list *list, int count);
+typedef int      (*indctr_set_fn)(void *inst, int led_id, struct og_indctr_state *st);
 
 struct og_persist {
     uint32_t magic;
@@ -591,28 +613,32 @@ typedef int (*gv_fn)(void);
 static void *g_orig_gv_handle = NULL;
 static volatile int g_worker_active = 0;
 static volatile int g_watcher_started = 0;
+static volatile int g_c1_cb_registered = 0;
+static volatile int g_c1_event_down = 0;
+static int      g_c1_cb_id = -1;
 static uint32_t g_c1_hold_ticks = 0;
 static int      g_c1_wait_release = 0;
 
-/* Send FX3 red REC Tally lamp state via Sony's native IPC (appFw.so 0x2e488c4: {0x80, state}).
- * state: 0 = OFF, 1 = ON. Safe no-op if OSAL symbols are unavailable.
+/* Hardware-verified FX3 red REC/Tally LED IDs via CIFInfraIndctr::SetState (libObj.so):
+ *   0x6a (front tally/self-timer), 0x83 (rear tally), 0x67 (top REC button ring), 0xd2 (tally).
+ *   Leaves Power LED (0x64) and Media Access LED (0x77) untouched.
  */
 static void tally_set(uint8_t state) {
-    osal_valloc_msg_fn valloc = (osal_valloc_msg_fn)dlsym(NULL, "osal_valloc_msg_wait");
-    osal_snd_msg_fn    snd    = (osal_snd_msg_fn)dlsym(NULL, "osal_snd_msg");
-    osal_free_msg_fn   freemsg = (osal_free_msg_fn)dlsym(NULL, "osal_free_msg");
-    if (!valloc || !snd) return;
-    void *msg = NULL;
-    if (valloc(FX3_TALLY_MSG_ID, &msg, 2u, 0u) != 0 || !msg) return;
-    uint8_t *b = (uint8_t *)msg;
-    b[0] = 0x80u;
-    b[1] = state;
-    if (snd(FX3_TALLY_MSG_ID, msg) != 0 && freemsg) {
-        freemsg(FX3_TALLY_MSG_ID, msg);
+    get_inst_fn   get_inst = (get_inst_fn)dlsym(NULL, "_ZN14CIFInfraIndctr11GetInstanceEv");
+    rel_inst_fn   rel_inst = (rel_inst_fn)dlsym(NULL, "_ZN14CIFInfraIndctr15ReleaseInstanceEv");
+    indctr_set_fn set_st   = (indctr_set_fn)dlsym(NULL, "_ZN14CIFInfraIndctr8SetStateEiRN11InfraIndctr6TStateE");
+    if (!get_inst || !set_st) return;
+    void *inst = get_inst();
+    if (!inst) return;
+    static const int tally_leds[4] = { 0x6a, 0x83, 0x67, 0xd2 };
+    struct og_indctr_state st = { (int32_t)state, -1, -1, {0} };
+    for (uint32_t i = 0; i < 4u; i++) {
+        set_st(inst, tally_leds[i], &st);
     }
+    if (rel_inst) rel_inst();
 }
 
-/* Blink FX3 red Tally lamp for on-set confirmation:
+/* Blink FX3 red REC/Tally lamps for on-set confirmation:
  *   OPEN_GATE_4K (1):  3 quick blinks (120 ms on / 120 ms off)
  *   PLAYBACK_ONLY (2): 1 long blink   (500 ms on)
  *   error:             5 rapid blinks (60 ms on / 60 ms off)
@@ -636,18 +662,46 @@ static void tally_confirm(int ok, uint32_t mode) {
     }
 }
 
-/* Read current physical pressed state of Custom Button 1 (0x000000a7) via lock-free InfraInput cache.
- * Returns 1 if held down, 0 otherwise.
+static void og_c1_input_callback(int cb_id, const struct og_input_event *ev) {
+    (void)cb_id;
+    if (!ev) return;
+    if (ev->event_id == OG_C1_EVENT_TAG) {
+        __atomic_store_n(&g_c1_event_down, (ev->status != 0u) ? 1 : 0, __ATOMIC_RELEASE);
+    }
+}
+
+static void ensure_c1_callback_registered(void) {
+    if (__atomic_load_n(&g_c1_cb_registered, __ATOMIC_ACQUIRE) != 0) return;
+    get_inst_fn             get_inst = (get_inst_fn)dlsym(NULL, "_ZN10InfraInput11GetInstanceEv");
+    infra_input_set_cb_fn   set_cb   = (infra_input_set_cb_fn)dlsym(NULL, "_ZN10InfraInput11SetCallbackEPiPFviP16_InfraInputEventE");
+    infra_input_set_list_fn set_list = (infra_input_set_list_fn)dlsym(NULL, "_ZN10InfraInput15SetEventKeyListEiP18_InfraInputKeyListi");
+    if (!get_inst || !set_cb || !set_list) return;
+    void *inst = get_inst();
+    if (!inst) return;
+    int id = -1;
+    if (set_cb(inst, &id, og_c1_input_callback) != 0 && id >= 0) {
+        struct og_input_key_list kl = { FX3_KEY_CUSTOM1, OG_C1_EVENT_TAG, FX3_KEY_SUB_ANY };
+        set_list(inst, id, &kl, 1);
+        g_c1_cb_id = id;
+        __atomic_store_n(&g_c1_cb_registered, 1, __ATOMIC_RELEASE);
+    }
+}
+
+/* Read current physical pressed state of Custom Button 1 (0x000000a7):
+ * Primary: event-driven InfraInput::SetCallback subscription (works for tactile buttons).
+ * Fallback: lock-free InfraInput::GetPhyKeyStatusCache if populated.
  */
 static int read_c1_pressed(void) {
-    infra_input_inst_fn get_inst = (infra_input_inst_fn)dlsym(NULL, "_ZN10InfraInput11GetInstanceEv");
-    infra_input_key_fn  get_key  = (infra_input_key_fn)dlsym(NULL, "_ZN10InfraInput20GetPhyKeyStatusCacheEiP21_InfraInputPhyKeyData");
+    ensure_c1_callback_registered();
+    if (__atomic_load_n(&g_c1_event_down, __ATOMIC_ACQUIRE) != 0) return 1;
+    get_inst_fn        get_inst = (get_inst_fn)dlsym(NULL, "_ZN10InfraInput11GetInstanceEv");
+    infra_input_key_fn get_key  = (infra_input_key_fn)dlsym(NULL, "_ZN10InfraInput20GetPhyKeyStatusCacheEiP21_InfraInputPhyKeyData");
     if (!get_inst || !get_key) return 0;
     void *inst = get_inst();
     if (!inst) return 0;
     uint32_t data[5] = {0, 0, 0, 0, 0};
     int st = get_key(inst, FX3_KEY_CUSTOM1, data);
-    if (st == 0x7fffffff) return 0; /* key not found */
+    if (st == 0x7fffffff) return 0;
     return (data[2] != 0u || st == 1) ? 1 : 0;
 }
 

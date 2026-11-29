@@ -413,9 +413,11 @@ def run_suite_3():
         "usleep": STUB_BASE + 0x100,
         "_ZN10InfraInput11GetInstanceEv": STUB_BASE + 0x110,
         "_ZN10InfraInput20GetPhyKeyStatusCacheEiP21_InfraInputPhyKeyData": STUB_BASE + 0x120,
-        "osal_valloc_msg_wait": STUB_BASE + 0x130,
-        "osal_snd_msg": STUB_BASE + 0x140,
-        "osal_free_msg": STUB_BASE + 0x150,
+        "_ZN10InfraInput11SetCallbackEPiPFviP16_InfraInputEventE": STUB_BASE + 0x130,
+        "_ZN10InfraInput15SetEventKeyListEiP18_InfraInputKeyListi": STUB_BASE + 0x140,
+        "_ZN14CIFInfraIndctr11GetInstanceEv": STUB_BASE + 0x150,
+        "_ZN14CIFInfraIndctr15ReleaseInstanceEv": STUB_BASE + 0x160,
+        "_ZN14CIFInfraIndctr8SetStateEiRN11InfraIndctr6TStateE": STUB_BASE + 0x170,
     }
 
     og_exports = load_elf_into_uc(mu, BUILD / "libopengate.so", 0x20000000, stub_map=stubs)
@@ -441,9 +443,11 @@ def run_suite_3():
         "av_maps": {},       # mapped_va -> (size, av_file_off, len)
         "fail_dma_write_at": None,  # 1-based write count to fail
         "c1_pressed": 0,
+        "c1_cb_fn": 0,
+        "c1_cb_registered_key": 0,
         "tally_events": [],
     }
-    TALLY_MSG_BUF = STUB_BASE + 0x1800
+    INPUT_EV_BUF = STUB_BASE + 0x1800
 
     proc_maps_text = (
         "".join(f"{0x7000000000 + i*0x10000:012x}-{0x7000001000 + i*0x10000:012x} r-xp 00000000 b3:0f {i} /usr/lib/libpad_{i:03d}.so\n" for i in range(90))
@@ -489,22 +493,31 @@ def run_suite_3():
         elif addr == stubs["_ZN10InfraInput11GetInstanceEv"]:
             ret_val(0xCAFE1000)
         elif addr == stubs["_ZN10InfraInput20GetPhyKeyStatusCacheEiP21_InfraInputPhyKeyData"]:
-            assert x0 == 0xCAFE1000 and (x1 & 0xFFFFFFFF) == 0xA7, f"Unexpected key query: {hex(x1)}"
-            pressed = state["c1_pressed"]
-            if x2:
-                mu.mem_write(x2, struct.pack("<IIIII", 0xA7, 0, pressed, 0, 0))
-            ret_val(pressed)
-        elif addr == stubs["osal_valloc_msg_wait"]:
-            assert (x0 & 0xFFFFFFFF) == 0x905D0046 and (x2 & 0xFFFFFFFF) == 2
-            mu.mem_write(x1, struct.pack("<Q", TALLY_MSG_BUF))
+            # Simulate real FX3 hardware: tactile C1 returns 0x7fffffff in cache -> callback path MUST drive state!
+            ret_val(0x7FFFFFFF)
+        elif addr == stubs["_ZN10InfraInput11SetCallbackEPiPFviP16_InfraInputEventE"]:
+            assert x0 == 0xCAFE1000 and x1 != 0 and x2 != 0
+            mu.mem_write(x1, struct.pack("<I", 7))
+            state["c1_cb_fn"] = x2
+            ret_val(1)
+        elif addr == stubs["_ZN10InfraInput15SetEventKeyListEiP18_InfraInputKeyListi"]:
+            assert x0 == 0xCAFE1000 and (x1 & 0xFFFFFFFF) == 7 and (x3 & 0xFFFFFFFF) == 1
+            kcode, ev_id, sub_c = struct.unpack("<III", bytes(mu.mem_read(x2, 12)))
+            assert kcode == 0xA7 and ev_id == 1 and sub_c == 0x7FFFFFFE
+            state["c1_cb_registered_key"] = kcode
+            ret_val(1)
+        elif addr == stubs["_ZN14CIFInfraIndctr11GetInstanceEv"]:
+            ret_val(0xCAFE2000)
+        elif addr == stubs["_ZN14CIFInfraIndctr15ReleaseInstanceEv"]:
             ret_val(0)
-        elif addr == stubs["osal_snd_msg"]:
-            assert (x0 & 0xFFFFFFFF) == 0x905D0046 and x1 == TALLY_MSG_BUF
-            hdr, st = struct.unpack("<BB", bytes(mu.mem_read(TALLY_MSG_BUF, 2)))
-            assert hdr == 0x80
-            state["tally_events"].append(st)
-            ret_val(0)
-        elif addr == stubs["osal_free_msg"]:
+        elif addr == stubs["_ZN14CIFInfraIndctr8SetStateEiRN11InfraIndctr6TStateE"]:
+            assert x0 == 0xCAFE2000
+            led_id = x1 & 0xFFFFFFFF
+            on_val, ptn, kind = struct.unpack("<iii", bytes(mu.mem_read(x2, 12)))
+            assert led_id in (0x6A, 0x83, 0x67, 0xD2), f"Unexpected LED id: {hex(led_id)}"
+            assert ptn == -1 and kind == -1
+            if led_id == 0x6A:  # record once per 4-LED pulse
+                state["tally_events"].append(on_val)
             ret_val(0)
         elif addr == stubs["_Z9dmm_allocjPj"]:
             assert x0 == 0x1000
@@ -885,50 +898,56 @@ def run_suite_3():
     print("  PASS [11/15] Mid-apply DMA fault at write #25: automatic rollback restored exact Sony stock SHA-256 (0 leaks)")
     passed += 1
 
-    # Case 12: C1 short tap (1.0 s = 10 ticks) in Photo mode -> must NOT toggle!
+    # Case 12: C1 short tap (1.0 s = 10 ticks) in Photo mode via real InfraInput::SetCallback -> must NOT toggle!
+    def set_c1_event(down: int):
+        if state["c1_cb_fn"] == 0:
+            assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
+            assert state["c1_cb_fn"] != 0 and state["c1_cb_registered_key"] == 0xA7
+        mu.mem_write(INPUT_EV_BUF, struct.pack("<III", 1, 0, down))
+        call_fn(mu, state["c1_cb_fn"], (7, INPUT_EV_BUF))
+
     set_sysmode(4)  # Photo mode (real FX3 *sysmode=4)
     state["tally_events"].clear()
-    state["c1_pressed"] = 1
+    set_c1_event(1)
     for _ in range(10):
         assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
-    state["c1_pressed"] = 0
+    set_c1_event(0)
     assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
     assert call_fn(mu, og_exports["og_selected"]) == 0 and len(state["tally_events"]) == 0
-    print("  PASS [12/15] C1 short tap (1.0s) in Photo mode: ignored (0 toggles, 0 tally blinks)")
+    print("  PASS [12/15] C1 short tap (1.0s) via InfraInput::SetCallback in Photo mode: ignored (0 toggles, 0 blinks)")
     passed += 1
 
     # Case 13: C1 long hold (2.0 s = 20 ticks) in Movie mode (*sysmode=3) -> must NOT toggle!
     set_sysmode(3)  # Movie mode
-    state["c1_pressed"] = 1
+    set_c1_event(1)
     for _ in range(20):
         assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
-    state["c1_pressed"] = 0
+    set_c1_event(0)
     assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
     assert call_fn(mu, og_exports["og_selected"]) == 0 and len(state["tally_events"]) == 0
     print("  PASS [13/15] C1 long hold (2.0s) in Movie mode: ignored (C1 keeps normal Movie function)")
     passed += 1
 
-    # Case 14: C1 hold 1.5 s (15 ticks) in Photo mode -> toggles OFF -> OPEN_GATE_4K, persists, 3x tally blinks, debounced!
+    # Case 14: C1 hold 1.5 s (15 ticks) in Photo mode -> toggles OFF -> OPEN_GATE_4K, persists, 3x CIFInfraIndctr blinks, debounced!
     set_sysmode(4)
     state["tally_events"].clear()
-    state["c1_pressed"] = 1
+    set_c1_event(1)
     res = [s32(call_fn(mu, og_exports["og_c1_poll_step"])) for _ in range(15)]
     assert res[:14] == [0] * 14 and res[14] == 1, f"Unexpected C1 toggle result: {res}"
-    # Holding 10 more ticks without releasing must be debounced (no double-toggle!)
     for _ in range(10):
         assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
     assert call_fn(mu, og_exports["og_selected"]) == 1
     assert state["tally_events"] == [1, 0, 1, 0, 1, 0], f"Expected 3x tally blinks, got {state['tally_events']}"
     verify_mode_sites(1)
     check_no_leaks()
-    print("  PASS [14/15] C1 hold 1.5s in Photo mode -> OPEN_GATE_4K (all 598 sites ON, 3x red tally blink, debounced)")
+    print("  PASS [14/15] C1 hold 1.5s in Photo mode -> OPEN_GATE_4K (all 598 sites ON, 3x CIFInfraIndctr blink, debounced)")
     passed += 1
 
     # Case 15: Release C1, then hold 1.5 s in Photo mode -> toggles OPEN_GATE_4K -> PLAYBACK_ONLY (stock 16:9 rec + 3:2 playback), 1x long blink!
-    state["c1_pressed"] = 0
+    set_c1_event(0)
     assert s32(call_fn(mu, og_exports["og_c1_poll_step"])) == 0
     state["tally_events"].clear()
-    state["c1_pressed"] = 1
+    set_c1_event(1)
     res = [s32(call_fn(mu, og_exports["og_c1_poll_step"])) for _ in range(15)]
     assert res[:14] == [0] * 14 and res[14] == 2, f"Unexpected C1 toggle-back result: {res}"
     assert call_fn(mu, og_exports["og_selected"]) == 2
