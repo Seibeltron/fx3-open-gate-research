@@ -4,6 +4,14 @@ __pycache__/
 unpacked/
 emu/build/
 out/
+deploy_permanent/out/
+deploy_permanent/opengated
+deploy_permanent/og_payload.h
+deploy_permanent/bt_inplace.sh
+deploy_permanent/fserr_patched.sh
+deploy_permanent/gfp_patched.sh
+deploy_permanent/bt_patched.sh
+deploy_permanent/sha_host_test
 *.so
 *.bin
 *.DAT

@@ -1,0 +1,70 @@
+# Permanent Open Gate 4K + 3:2 Playback for Sony ILME-FX3 (Ver. 7.02)
+
+> **Sony ILME-FX3 Firmware Ver. 7.02 ONLY.**
+> Do **not** run on any other camera model or firmware version. All installer SHA-256 guards verify exact FX3 7.02 files and will refuse to write if anything mismatches, but any flash modification carries inherent risk. Use at your own risk.
+
+## What this gives you (hardware-verified on physical ILME-FX3 Ver. 7.02)
+- **Automatic boot-time 3:2 Open Gate recording + in-camera 3:2 playback** (`3840×2560` / `4240×2832` in XAVC HS 4K, XAVC S 4K, and XAVC S-I 4K at 24p/25p/30p) across normal power-cycles and battery pulls.
+- **Zero Sony ELF binaries modified on flash:** `/usr/lib/libIMDB.so`, `appFw.so`, `av-cam.bin`, `cpapp-b.bin`, and `libmpr.so` remain **100% factory stock** on disk and are patched only in RAM at boot.
+- **Hibernation-safe architecture:**
+  - Standalone ~30 KB root daemon installed to `/setting/opengated` (`/dev/nflasha2` vfat RW, outside `/usr` ext2; lock/status live in pure RAM `/tmp_wbshd`).
+  - Only **one** file on `/usr` is touched: `/usr/bin/startBTCore.sh` (503 bytes) is overwritten **strictly in-place** (`O_WRONLY`, no `rename`, exact same inode/block/503-byte length) so Sony's `nflasha5` hibernation snapshot always reads the updated script fresh from disk on every wake (`~430 ms`).
+  - Pre-flight live 7-subsystem self-check gate executes `/setting/opengated --self-check` on the live camera (verifying `libosal_uipc.so`, `im.elf` maps, `*sysmode`, live C1 `0x66` pointer, all `38/38` firmware guards, and direct UIPC Tally LEDs) **before** touching `/usr`.
+- **In-camera `C1` button hold toggle + red Tally LED feedback:**
+  - Tip: In the FX3 menu, set **Custom Key (Still) → C1** to **Not Set** so holding `C1` in Photo mode doesn't pop up a Sony warning.
+  - **2 quick red Tally blinks:** Open Gate 4K + 3:2 playback armed.
+  - **Hold `C1` ~1.5s in Photo mode → 1 long red Tally blink:** Instant live switch to **Stock 16:9 (+ 3:2 playback)** for 60p/120p/S&Q (no reboot required; your 3:2 clips still play back in-camera).
+  - **Hold `C1` ~1.5s in Photo mode again:**
+    - If you have not entered Movie mode in 16:9 yet: **2 quick blinks** (instant live switch back to Open Gate 4K).
+    - If you already filmed in Stock 16:9 on this wake: **3 quick blinks** (crash-guard — saves Open Gate 4K cleanly to `/setting/open_gate.dat` without hot-patching over warm 16:9 Movie buffers; flick Power **OFF → ON** once and you'll wake in clean 3:2 Open Gate with **2 quick blinks**).
+- **Emergency SD/CFexpress card overrides** (drop an empty file in the root of either card before powering on):
+  - `OPENGATE.OFF` — highest priority; boots 100% stock (no patches applied).
+  - `OPENGATE.PB` — forces Stock 16:9 recording with 3:2 playback enabled.
+  - `OPENGATE.ON` — forces Open Gate 4K + 3:2 playback.
+- **1-click stock uninstaller:** Restores `/usr/bin/startBTCore.sh` strictly in-place back to exact 503-byte factory stock (SHA-256 verified), removes `/setting/opengated` and `/setting/open_gate.dat`, and remounts `/usr` read-only.
+
+## Prerequisites
+1. **Sony ILME-FX3 on Firmware Ver. 7.02** with USB Connection set to **Mass Storage** and a charged battery.
+2. A local clone of **[ArcaneLantern/fx3-open-gate-test](https://github.com/ArcaneLantern/fx3-open-gate-test)** placed next to this repository (with its macOS/Windows USB Python environment already set up — verify `check_readonly` works first!).
+3. Your own locally unpacked FX3 Ver. 7.02 `BODYDATA.DAT` (extracted with `fwtool.py` from Sony's official 7.02 update so `0700_part_image/dev/nflasha15_unpacked` exists).
+4. Python 3.10+ with `ziglang` installed (`pip install ziglang`) to cross-compile the AArch64 binaries locally.
+
+## Step 1 — Build locally from source (no Sony binaries redistributed)
+```bash
+# From the repository root:
+python3 -m venv .venv
+.venv/bin/pip install ziglang
+
+export FX3_UNPACKED_DIR=/path/to/unpacked/firmware.tar_unpacked/0700_part_image/dev
+export FX3_KIT_DIR=/path/to/fx3-open-gate-test
+
+# Generates emu/build/fx3_sites.h, compiles opengated + guarded USB installers,
+# verifies freestanding C SHA-256 against Python hashlib, and pins SHA-256s in run_deploy.py:
+.venv/bin/python deploy_permanent/build_deploy.py
+```
+
+## Step 2 — Run offline simulated USB selftests
+```bash
+# Use the Python venv from fx3-open-gate-test (has pyusb / PMCA-RE):
+"$FX3_KIT_DIR/macos/.venv/bin/python" -I -B deploy_permanent/run_deploy.py install --selftest
+"$FX3_KIT_DIR/macos/.venv/bin/python" -I -B deploy_permanent/run_deploy.py uninstall --selftest
+"$FX3_KIT_DIR/macos/.venv/bin/python" -I -B deploy_permanent/run_deploy.py status --selftest
+```
+All three must print `PASS  simulated FX3 ... + 15/15 USB safety refusals passed`.
+
+## Step 3 — Install on your FX3 Ver. 7.02
+1. Put your FX3 in **Photo mode** (`Still`), power-cycle **OFF → ON**, plug in USB-C, and wait ~3 seconds until **"Mass Storage"** appears on the LCD.
+2. **macOS:** Double-click `deploy_permanent/install_permanent.command` (or run from Terminal with `FX3_KIT_DIR` exported if `fx3-open-gate-test` isn't in the sibling folder).
+   **Linux / Windows:** Run `run_deploy.py install --go` with the `fx3-open-gate-test` Python environment (elevated/sudo if required for USB takeover).
+3. Confirm the output ends with:
+   - `LIVE_SELFCHECK_GATE: PASS` (`6_guards: ok=38/38 fail=0`)
+   - `OUTCOME: PERMANENT_INSTALL_DONE`
+   - `remount /usr RO rc=0`
+   and the camera's red Tally LEDs blink twice.
+4. Unplug USB-C, flip FX3 **OFF → ON** in Photo mode, and wait ~2 seconds for **2 quick red Tally blinks**. Switch to Movie mode (4K 24p/25p/30p) — you are in full 3:2 Open Gate with in-camera 3:2 playback.
+
+## Checking status or uninstalling
+- **Read-only live status + 598-site RAM audit (0 flash writes):**
+  Run `deploy_permanent/check_status.command` (or `run_deploy.py status --go`).
+- **Restore 100% factory stock:**
+  Put the FX3 in **Photo mode**, power-cycle OFF → ON, plug in USB-C, and run `deploy_permanent/uninstall_permanent.command` (or `run_deploy.py uninstall --go`). Confirm `OUTCOME: PERMANENT_UNINSTALL_DONE (100% stock)`.

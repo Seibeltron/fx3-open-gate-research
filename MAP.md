@@ -188,3 +188,20 @@ Cross-referencing the live FX3 7.02 `/proc/self/status`, `/proc/self/maps`, and 
 - `appFw.so`'s exact menu-item **disabled-check** dispatcher (counterpart to A7 IV's `0x1c14e6c`) and **menu setter/commit** callback slots on `0xa0`-byte records have not yet been traced via full Ghidra decompilation (75 MB binary).
 - Exact boot-time ordering between `im.elf`'s `libIMDB.so` `init`/`resume` callbacks and coprocessor (`cpapp-b.bin`) readiness is inferred from `libIMDB.so` order (`[81]`..`[143]`..`[223]`) and would need one runtime check on hardware once a recovery cable exists.
 
+### Hardware-Verified Permanent Architecture — Hibernation-Safe `/setting/opengated` + 503-Byte In-Place `/usr/bin/startBTCore.sh` (2026-11-29)
+Live hardware testing on physical Sony ILME-FX3 Ver. 7.02 revealed three critical properties of Sony's `nflasha5` hibernation snapshot that led to a **zero-Sony-ELF-binary-modified** permanent architecture (`deploy_permanent/`):
+
+1. **Why `libIMDB.so` and `rename()` edits on `/usr` don't survive wakes:**
+   - Even after a battery pull, the FX3 boots by restoring the pre-baked 209 MB hibernation RAM snapshot (`nflasha5`), where `im.elf` (`pid 531`) wakes up with factory `libIMDB.so` already mapped in RAM.
+   - Furthermore, `nflasha5` preserves kernel ext2 **dentry + inode slab state** (`filename → old inode # → old data block # + old i_size`) for `/usr` (`/dev/nflasha15`) while dropping clean file-backed page cache. Using `rename()` on `/usr` creates a new inode while `nflasha5` continues reading the **old** inode's block on disk.
+   - **Solution:** Overwrite `/usr/bin/startBTCore.sh` (which runs at `~430 ms` on every single power-switch wake and battery pull) **strictly in-place** (`O_WRONLY`, no `O_TRUNC`, no `rename`, exact same 503-byte length, same inode, same ext2 data block) to launch a standalone ~30 KB daemon placed at **`/setting/opengated`** (`/dev/nflasha2` vfat RW, outside `/usr` ext2). Zero Sony ELF binaries are modified on flash and zero new files or inodes are added to `/usr`.
+2. **Standalone root daemon (`/setting/opengated`) using only `libosal_uipc.so`:**
+   - Loads only `/usr/lib/libosal_uipc.so` (zero `libsencore.so` or `libObj.so` dependency). Reimplements `dmm_alloc` (`0x61003c`), `dmm_free`, `sen_control_cache_cp` / `sen_control_dmm_cp` (`0x928a0770`), `/dev/pcidma` (`ioctl 0x40185001`), and direct `CIFInfraIndctr::SetState` (`0x807e002f`, LEDs `0x6a, 0x83, 0x67, 0xd2` with required `ptn=-1, kind=-1` wildcards) via pure kernel UIPC.
+   - Reads `im.elf`'s live `*sysmode` (`appFw.so + 0x08226d90`) and live `InfraInput` button table (`libObj.so + 0x2cde48` → `[infra + 0xf0]` subscriber list → `0x50`-byte entries, key at `+0x04`, live state at `+0x14`) via read-only `/proc/<im_pid>/mem`.
+   - **Live-captured FX3 `C1` physical keycode:** `0x00000066` (`0` released → `1` held; `0x000000a7` stays `0x7fffffff` unconnected on FX3 body). `im.elf` reallocates its `InfraInput` key array across warm wakes, so `opengated` refreshes the `0x66` address on every wake/re-apply and every 2 s while idle in Photo mode.
+   - **Pure RAM runtime state:** `/tmp` is VFAT flash (`/dev/nflasha10`), so lock and status files live in `/tmp_wbshd/` (`tmpfs` RAM) to avoid flash wear and unmount kills.
+3. **16:9 → Open Gate warm Movie-buffer crash-guard:**
+   - `Open Gate 4K → Stock 16:9` switches cleanly live in Photo mode (**1 long red blink**).
+   - Once Movie mode has run in Stock 16:9 (`sysmode == 3`), expanding back `16:9 → 3:2` over warm 16:9 Movie buffers causes the known upstream purple live view and watchdog reboot. `opengated` tracks `g_movie_in_pb` and, when toggling `16:9 → Open Gate` after filming 16:9, persists `OPEN_GATE_4K` to `/setting/open_gate.dat` and emits **3 quick red blinks** without hot-patching; flipping Power OFF → ON wakes cleanly in 3:2 Open Gate (**2 quick red blinks**).
+   - Verified end-to-end on physical ILME-FX3 Ver. 7.02 (`38/38` guards, `598/598` sites, 0 foreign bytes, full round-trip 3:2 & 16:9 recording + in-camera playback + persistence across power-cycles).
+
