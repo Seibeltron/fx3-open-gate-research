@@ -18,10 +18,12 @@
        - **2 quick red blinks:** Open Gate 4K + 3:2 playback armed.
        - **1 long red blink:** Instant live switch to Stock 16:9 (+ 3:2 playback) for 60p/120p/S&Q.
        - **3 quick red blinks:** Crash-guard when returning `16:9 → Open Gate` after filming 16:9 (saves Open Gate to `/setting/open_gate.dat` without hot-patching over warm 16:9 Movie buffers — flick Power OFF→ON for clean 3:2).
+     - **Optional custom LCD boot splash (`/setting/opengate_boot.rle`):** Displays any user-supplied PNG/JPG/BMP/SVG cleanly on the FX3's `640×480` 16-bit `RGBA4444` dual GRM OSD buffers (`memcpy` + ARM64 `dc cvac`, ~2s on Photo-mode boot/wake, instant abort on Movie mode, zero writes to `/usr`, survives SD card swaps/formats). Completely disabled when no logo file is installed.
      - **SD/CFexpress emergency overrides:** `OPENGATE.OFF` (100% stock) > `OPENGATE.PB` (16:9 rec + 3:2 playback) > `OPENGATE.ON` > `/setting/open_gate.dat`.
    - **`installer.c`** — Guarded installer & 1-click stock uninstaller with a live 7-subsystem pre-flight gate (`/setting/opengated --self-check`) before writing `/usr`.
-   - **`status_check.c`** — Read-only live status + full 38-guard / 598-site RAM audit (0 flash writes).
-   - **`build_deploy.py`**, **`run_deploy.py`**, and macOS `.command` launchers (`install_permanent.command`, `uninstall_permanent.command`, `check_status.command`).
+   - **`logo_uploader.c`**, **`set_boot_logo.py`**, and **`set_boot_logo.command`** — Optional 1-click custom boot-logo encoder (`OGB1` RGBA4444 RLE) and uploader/clearer targeting only `/setting/opengate_boot.rle` (0 writes to `/usr`).
+   - **`status_check.c`** — Read-only live status & boot-splash diagnostic (0 flash writes).
+   - **`build_deploy.py`**, **`run_deploy.py`**, and macOS `.command` launchers (`setup_and_build.command`, `install_permanent.command`, `uninstall_permanent.command`, `check_status.command`, `set_boot_logo.command`).
 
 2. **[playback_fix/](playback_fix/)** — Generator, ARM64 machine-code emulator, and ELF E2E test harness for **`avdec32_fx3_v1`** (hardware-verified on physical ILME-FX3 7.02 for XAVC HS 4K 10-bit HEVC, XAVC S-I 4K 10-bit All-Intra 4:2:2, and stock 16:9 clips; submitted upstream in [ArcaneLantern/fx3-open-gate-test#12](https://github.com/ArcaneLantern/fx3-open-gate-test/pull/12)).
 

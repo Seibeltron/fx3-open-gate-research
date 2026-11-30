@@ -204,4 +204,12 @@ Live hardware testing on physical Sony ILME-FX3 Ver. 7.02 revealed three critica
    - `Open Gate 4K → Stock 16:9` switches cleanly live in Photo mode (**1 long red blink**).
    - Once Movie mode has run in Stock 16:9 (`sysmode == 3`), expanding back `16:9 → 3:2` over warm 16:9 Movie buffers causes the known upstream purple live view and watchdog reboot. `opengated` tracks `g_movie_in_pb` and, when toggling `16:9 → Open Gate` after filming 16:9, persists `OPEN_GATE_4K` to `/setting/open_gate.dat` and emits **3 quick red blinks** without hot-patching; flipping Power OFF → ON wakes cleanly in 3:2 Open Gate (**2 quick red blinks**).
    - Verified end-to-end on physical ILME-FX3 Ver. 7.02 (`38/38` guards, `598/598` sites, 0 foreign bytes, full round-trip 3:2 & 16:9 recording + in-camera playback + persistence across power-cycles).
+4. **Hardware-Verified Custom LCD Boot Splash (`libObj.so` GRM Dual-Buffer OSD, 2026-11-30):**
+   - Sony's `libObj.so` manages the live rear-LCD OSD via a double-buffered GRM screen singleton:
+     - `grm = *(libObj.so + 0x2ce528)` → `scr = *(grm + 0x08)`
+     - `sl0 = *(scr + 0x60)` (back/draw slot) and `sl1 = *(scr + 0x68)` (live front slot, swapped via `ldp/stp` at `0xf33ec`)
+     - Each `0x20`-byte slot stores `BMP*` at `+0x00`, `im.elf` VA at `+0x10`, and DMA physical address at `+0x18` (e.g. `0x43feb5100` / `0x43ae96100`).
+   - Pixel format hardware-verified on physical FX3 7.02 LCD: **`640×480` 16-bit `RGBA4444`** (`(R4<<12)|(G4<<8)|(B4<<4)|A4`, Red-Green-Blue channel order, top-down).
+   - `opengated` optionally loads `/setting/opengate_boot.rle` (`OGB1` header + `(uint16_t count, uint16_t rgba4444)` RLE stream, uploaded via `deploy_permanent/set_boot_logo.command` with zero writes to `/usr`) and paints both physical buffers via cached `/dev/mem` (`O_RDWR`) `memcpy` + ARM64 `dc cvac` + `dsb sy` (~1.2 ms/frame, repainted every 4 ms for ~2 s so `im.elf`'s 30 Hz HUD redraw does not flicker through, with immediate abort/restore on Movie mode).
+   - Note: SD/CFexpress cards are not mounted in Linux `/proc/mounts` on FX3 7.02 (accessed directly by `im.elf` over `/dev/mmcb1`), so storing the ~10 KB RLE splash on `/setting` keeps it persistent across card swaps and in-camera formats.
 

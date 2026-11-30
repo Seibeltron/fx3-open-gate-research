@@ -50,11 +50,11 @@ import fx3_run as FX  # noqa: E402
 
 FIRMWARE = "7.02"
 INSTALL_LIB = HERE / "libJit_fx3_install.so"
-INSTALL_SHA256 = "6272de14bc6687744140078e6569b0f25e18e2a7fda9e43b66dcbededfee525f"
+INSTALL_SHA256 = "559c0d65f61adbc84409d557efc71233980ae5bc7570e3e67f06e5c03a9f0f95"
 UNINSTALL_LIB = HERE / "libJit_fx3_uninstall.so"
 UNINSTALL_SHA256 = "aa4429d7b16bf74557d7651ca7d3c0b8c38cdcad3017ab41abde98aea99171f7"
 STATUS_LIB = HERE / "libJit_fx3_status.so"
-STATUS_SHA256 = "4239760c7ef03375878258055c36815cd896291959266d8e6ac8366393f6d1fd"
+STATUS_SHA256 = "c5342c258127da7546c1ef91bd73d68babbc5d58fcf4651291141034698fb3a7"
 DEVINFO = CT6 / "helper_fx3" / "DeviceInfo.xml"
 OUT_ROOT = HERE / "out"
 
@@ -64,11 +64,13 @@ def make_checker(mode: str):
         "install": "readcheck 1 level 96",
         "uninstall": "readcheck 1 level 97",
         "status": "readcheck 1 level 95",
+        "logo": "readcheck 1 level 95",
     }[mode]
     want_out = {
         "install": "OUTCOME: PERMANENT_INSTALL_DONE",
         "uninstall": "OUTCOME: PERMANENT_UNINSTALL_DONE",
         "status": "OUTCOME: STATUS_CHECK_DONE",
+        "logo": "OUTCOME: LOGO_DONE",
     }[mode]
 
     def check_result(data):
@@ -94,11 +96,13 @@ def make_canned(mode: str):
         "install": "readcheck 1 level 96",
         "uninstall": "readcheck 1 level 97",
         "status": "readcheck 1 level 95",
+        "logo": "readcheck 1 level 95",
     }[mode]
     out = {
         "install": "OUTCOME: PERMANENT_INSTALL_DONE",
         "uninstall": "OUTCOME: PERMANENT_UNINSTALL_DONE (100% stock)",
         "status": "OUTCOME: STATUS_CHECK_DONE",
+        "logo": "OUTCOME: LOGO_DONE",
     }[mode]
 
     def run_helper(_data):
@@ -150,16 +154,29 @@ class SlowReadInner:
         return getattr(self._inner, name)
 
 
-def configure(mode: str):
-    R.LEVEL = {"install": 196, "uninstall": 197, "status": 195}[mode]
+def configure(mode: str, logo_lib: Path | None = None):
+    R.LEVEL = {"install": 196, "uninstall": 197, "status": 195, "logo": 195}[mode]
     R.DESIGN = f"fx3_permanent_{mode}"
-    R.LIB = {"install": INSTALL_LIB, "uninstall": UNINSTALL_LIB, "status": STATUS_LIB}[mode]
-    R.LIB_SHA256 = {"install": INSTALL_SHA256, "uninstall": UNINSTALL_SHA256, "status": STATUS_SHA256}[mode]
-    R.KNOWN_LIBS = {
-        INSTALL_SHA256: "fx3_permanent_install",
-        UNINSTALL_SHA256: "fx3_permanent_uninstall",
-        STATUS_SHA256: "fx3_permanent_status",
-    }
+    if mode == "logo":
+        if not logo_lib or not logo_lib.is_file():
+            raise SystemExit(f"logo mode requires an existing --logo-lib file (got {logo_lib})")
+        lsha = hashlib.sha256(logo_lib.read_bytes()).hexdigest()
+        R.LIB = logo_lib
+        R.LIB_SHA256 = lsha
+        R.KNOWN_LIBS = {
+            INSTALL_SHA256: "fx3_permanent_install",
+            UNINSTALL_SHA256: "fx3_permanent_uninstall",
+            STATUS_SHA256: "fx3_permanent_status",
+            lsha: "fx3_permanent_logo",
+        }
+    else:
+        R.LIB = {"install": INSTALL_LIB, "uninstall": UNINSTALL_LIB, "status": STATUS_LIB}[mode]
+        R.LIB_SHA256 = {"install": INSTALL_SHA256, "uninstall": UNINSTALL_SHA256, "status": STATUS_SHA256}[mode]
+        R.KNOWN_LIBS = {
+            INSTALL_SHA256: "fx3_permanent_install",
+            UNINSTALL_SHA256: "fx3_permanent_uninstall",
+            STATUS_SHA256: "fx3_permanent_status",
+        }
     R.check_result = make_checker(mode)
     R.known_answer = FX.known_answer
     R.run_helper = make_canned(mode)
@@ -182,11 +199,12 @@ def selftest(mode: str, lib: bytes):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("mode", choices=("install", "uninstall", "status"))
+    ap.add_argument("mode", choices=("install", "uninstall", "status", "logo"))
+    ap.add_argument("--logo-lib", type=Path, default=None)
     ap.add_argument("--selftest", action="store_true")
     ap.add_argument("--go", action="store_true")
     a = ap.parse_args()
-    lib = configure(a.mode)
+    lib = configure(a.mode, a.logo_lib)
     selftest(a.mode, lib)
     if a.selftest or not a.go:
         return

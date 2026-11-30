@@ -57,6 +57,11 @@ enum {
 /* Verified Sony FX3 Ver. 7.02 addresses */
 #define FX3_APPFW_SYSMODE_OFF     0x08226d90ULL  /* appFw.so native_mode() -> adrp 0x821c000 + 0x538 + 0xa858 */
 #define FX3_LIBOBJ_INFRA_PTR_OFF  0x002cde48ULL  /* libObj.so InfraInput::GetInstance() -> adrp 0x2cd000 + 0xe48 */
+#define FX3_LIBOBJ_GRM_PTR_OFF    0x002ce528ULL  /* libObj.so GRM screen manager singleton */
+#define FX3_OSD_W                 640u
+#define FX3_OSD_H                 480u
+#define FX3_OSD_PIXELS            (FX3_OSD_W * FX3_OSD_H)
+#define FX3_OSD_BYTES             (FX3_OSD_PIXELS * 2u)
 #define FX3_SYSMODE_MOVIE         3u
 #define FX3_KEY_CUSTOM1           0x00000066u    /* Hardware-captured FX3 physical C1 button (0->1 on live press!) */
 #define FX3_AVCAM_PHYS_BASE       0x401000000ULL
@@ -134,6 +139,8 @@ static uint32_t g_cur_mode = OG_MODE_OFF;
 static uint32_t g_want_mode = OG_MODE_OPEN_GATE_4K;
 static int      g_applied_once = 0;
 static int      g_movie_in_pb = 0;  /* set when Movie mode (sysmode==3) ran while in Stock 16:9 */
+static int      g_splash_shown = 0; /* 1 once OPENGATE_BOOT.BMP has displayed on this boot/wake */
+static char     g_splash_diag[192] = "none";
 static int      g_last_rc = 0;
 static uint32_t g_toggle_count = 0;
 static uint32_t g_apply_count = 0;
@@ -156,31 +163,44 @@ static int file_exists(const char *path) {
     return 1;
 }
 
+static int find_sd_or_setting_file(const char *filename, char *out_path, size_t cap) {
+    /* 1. Dynamically scan /proc/mounts for any mounted SD card (vfat/exfat/msdos/fuse/mmc) */
+    FILE *mf = fopen("/proc/mounts", "r");
+    if (mf) {
+        char line[512];
+        while (fgets(line, sizeof(line), mf)) {
+            char dev[128], mnt[192], fstype[64];
+            if (sscanf(line, "%127s %191s %63s", dev, mnt, fstype) == 3) {
+                if (strcmp(fstype, "vfat") == 0 || strcmp(fstype, "exfat") == 0 ||
+                    strcmp(fstype, "msdos") == 0 || strncmp(fstype, "fuse", 4) == 0 ||
+                    strncmp(dev, "/dev/mmc", 8) == 0 || strncmp(mnt, "/image_ms", 9) == 0 ||
+                    strncmp(mnt, "/mnt/sd", 7) == 0) {
+                    int n = snprintf(out_path, cap, "%s/%s", mnt, filename);
+                    if (n > 0 && (size_t)n < cap && file_exists(out_path)) {
+                        fclose(mf);
+                        return 1;
+                    }
+                }
+            }
+        }
+        fclose(mf);
+    }
+    /* 2. Static Sony SD mount fallbacks + /setting fallback */
+    static const char *const dirs[] = {
+        "/image_msa", "/image_msb", "/mnt/sd0", "/mnt/sd1", "/setting"
+    };
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        int n = snprintf(out_path, cap, "%s/%s", dirs[i], filename);
+        if (n > 0 && (size_t)n < cap && file_exists(out_path)) return 1;
+    }
+    return 0;
+}
+
 static int check_override(uint32_t *out_mode) {
-    static const char *const off_paths[] = {
-        "/image_msa/OPENGATE.OFF", "/image_msb/OPENGATE.OFF",
-        "/mnt/sd0/OPENGATE.OFF",   "/mnt/sd1/OPENGATE.OFF",
-        "/setting/OPENGATE.OFF",
-    };
-    static const char *const pb_paths[] = {
-        "/image_msa/OPENGATE.PB", "/image_msb/OPENGATE.PB",
-        "/mnt/sd0/OPENGATE.PB",   "/mnt/sd1/OPENGATE.PB",
-        "/setting/OPENGATE.PB",
-    };
-    static const char *const on_paths[] = {
-        "/image_msa/OPENGATE.ON", "/image_msb/OPENGATE.ON",
-        "/mnt/sd0/OPENGATE.ON",   "/mnt/sd1/OPENGATE.ON",
-        "/setting/OPENGATE.ON",
-    };
-    for (size_t i = 0; i < sizeof(off_paths) / sizeof(off_paths[0]); i++) {
-        if (file_exists(off_paths[i])) { *out_mode = OG_MODE_OFF; return 1; }
-    }
-    for (size_t i = 0; i < sizeof(pb_paths) / sizeof(pb_paths[0]); i++) {
-        if (file_exists(pb_paths[i])) { *out_mode = OG_MODE_PLAYBACK_ONLY; return 1; }
-    }
-    for (size_t i = 0; i < sizeof(on_paths) / sizeof(on_paths[0]); i++) {
-        if (file_exists(on_paths[i])) { *out_mode = OG_MODE_OPEN_GATE_4K; return 1; }
-    }
+    char p[256];
+    if (find_sd_or_setting_file("OPENGATE.OFF", p, sizeof(p))) { *out_mode = OG_MODE_OFF; return 1; }
+    if (find_sd_or_setting_file("OPENGATE.PB",  p, sizeof(p))) { *out_mode = OG_MODE_PLAYBACK_ONLY; return 1; }
+    if (find_sd_or_setting_file("OPENGATE.ON",  p, sizeof(p))) { *out_mode = OG_MODE_OPEN_GATE_4K; return 1; }
     return 0;
 }
 
@@ -770,6 +790,201 @@ static int reconcile(struct og_libs *libs, struct og_im *im, uint32_t target_mod
     return OG_OK;
 }
 
+/* Optional user-replaceable 640x480 24-bit Windows BMP boot splash (OPENGATE_BOOT.BMP).
+ * Checks any mounted SD card first, then /setting/OPENGATE_BOOT.BMP. If absent, does nothing.
+ * Paints both GRM OSD front+back buffers (phys via /dev/mem O_SYNC + im.elf VA via /proc/pid/mem)
+ * for ~2.5s (aborts/restores immediately if Movie mode is entered), then restores original OSD.
+ */
+static int load_bmp_rgba4444(const char *path, uint16_t *out_fb) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t hdr[54];
+    if (read(fd, hdr, sizeof(hdr)) != (ssize_t)sizeof(hdr)) { close(fd); return -2; }
+    if (hdr[0] != 'B' || hdr[1] != 'M') { close(fd); return -3; }
+
+    uint32_t pix_off = load_le32(hdr + 10);
+    int32_t  w_raw   = (int32_t)load_le32(hdr + 18);
+    int32_t  h_raw   = (int32_t)load_le32(hdr + 22);
+    uint16_t bpp     = (uint16_t)(hdr[28] | ((uint16_t)hdr[29] << 8));
+    uint32_t comp    = load_le32(hdr + 30);
+    int      topdown = (h_raw < 0);
+    uint32_t w       = (w_raw > 0) ? (uint32_t)w_raw : 0u;
+    uint32_t h       = (h_raw < 0) ? (uint32_t)(-h_raw) : (uint32_t)h_raw;
+
+    if (bpp != 24u || comp != 0u || w == 0u || h == 0u || w > FX3_OSD_W || h > FX3_OSD_H) {
+        close(fd);
+        return -4;
+    }
+
+    /* Fill solid black opaque background (RGBA4444 = 0x000f) */
+    for (uint32_t i = 0; i < FX3_OSD_PIXELS; i++) out_fb[i] = 0x000fu;
+
+    uint32_t stride = ((w * 3u) + 3u) & ~3u;
+    uint8_t row[FX3_OSD_W * 3u + 4u];
+    uint32_t x0 = (FX3_OSD_W - w) / 2u;
+    uint32_t y0 = (FX3_OSD_H - h) / 2u;
+
+    if (lseek(fd, (off_t)pix_off, SEEK_SET) < 0) { close(fd); return -5; }
+    for (uint32_t r = 0; r < h; r++) {
+        uint32_t got = 0;
+        while (got < stride) {
+            ssize_t n = read(fd, row + got, stride - got);
+            if (n <= 0) { close(fd); return -6; }
+            got += (uint32_t)n;
+        }
+        uint32_t dy = y0 + (topdown ? r : (h - 1u - r));
+        uint16_t *dst = out_fb + dy * FX3_OSD_W + x0;
+        for (uint32_t x = 0; x < w; x++) {
+            uint16_t b4 = (uint16_t)(row[x * 3u + 0u] >> 4);
+            uint16_t g4 = (uint16_t)(row[x * 3u + 1u] >> 4);
+            uint16_t r4 = (uint16_t)(row[x * 3u + 2u] >> 4);
+            dst[x] = (uint16_t)((r4 << 12) | (g4 << 8) | (b4 << 4) | 0x000fu);
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+static int load_rle_rgba4444(const char *path, uint16_t *out_fb) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    uint8_t hdr[8];
+    if (read(fd, hdr, 8) != 8) { close(fd); return -2; }
+    if (hdr[0] != 'O' || hdr[1] != 'G' || hdr[2] != 'B' || hdr[3] != '1') { close(fd); return -3; }
+    uint32_t runs = load_le32(hdr + 4);
+    if (runs == 0u || runs > FX3_OSD_PIXELS) { close(fd); return -4; }
+
+    uint16_t buf[512]; /* 256 (cnt, val) pairs per read */
+    uint32_t pos = 0, done = 0;
+    while (done < runs && pos < FX3_OSD_PIXELS) {
+        uint32_t take = runs - done;
+        if (take > 256u) take = 256u;
+        size_t need = (size_t)take * 4u;
+        uint8_t *dst = (uint8_t *)buf;
+        size_t got = 0;
+        while (got < need) {
+            ssize_t n = read(fd, dst + got, need - got);
+            if (n <= 0) { close(fd); return -5; }
+            got += (size_t)n;
+        }
+        for (uint32_t i = 0; i < take && pos < FX3_OSD_PIXELS; i++) {
+            uint16_t cnt = buf[i * 2u];
+            uint16_t val = buf[i * 2u + 1u];
+            while (cnt-- > 0 && pos < FX3_OSD_PIXELS) out_fb[pos++] = val;
+        }
+        done += take;
+    }
+    close(fd);
+    while (pos < FX3_OSD_PIXELS) out_fb[pos++] = 0x000fu;
+    return 0;
+}
+
+static void dcache_clean_range(const void *ptr, size_t len) {
+    uintptr_t p = (uintptr_t)ptr & ~(uintptr_t)63u;
+    uintptr_t end = (uintptr_t)ptr + len;
+    while (p < end) {
+        __asm__ volatile("dc cvac, %0" :: "r"(p) : "memory");
+        p += 64u;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static void *map_osd_phys(int mfd, uint64_t phys, uint16_t **out_fb, size_t *out_len) {
+    if (phys < 0x400000000ULL || phys >= 0x500000000ULL) return NULL;
+    uint64_t pbase = phys & ~0xFFFULL;
+    uint64_t poff  = phys - pbase;
+    size_t   mlen  = (size_t)((poff + FX3_OSD_BYTES + 0xFFFULL) & ~0xFFFULL);
+    void *m = mmap(NULL, mlen, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, (off_t)pbase);
+    if (m == MAP_FAILED) return NULL;
+    *out_fb  = (uint16_t *)((uintptr_t)m + (uintptr_t)poff);
+    *out_len = mlen;
+    return m;
+}
+
+static void show_boot_splash(const struct og_im *im, int fd_im_ro) {
+    char src_path[256];
+    int mode = 0; /* 1 = RLE (/setting/opengate_boot.rle), 2 = BMP */
+    if (file_exists("/setting/opengate_boot.rle")) {
+        snprintf(src_path, sizeof(src_path), "/setting/opengate_boot.rle");
+        mode = 1;
+    } else if (find_sd_or_setting_file("OPENGATE_BOOT.BMP", src_path, sizeof(src_path))) {
+        mode = 2;
+    } else {
+        snprintf(g_splash_diag, sizeof(g_splash_diag), "no_logo");
+        return;
+    }
+
+    uint16_t *splash = (uint16_t *)malloc(FX3_OSD_BYTES);
+    uint16_t *saved0 = (uint16_t *)malloc(FX3_OSD_BYTES);
+    uint16_t *saved1 = (uint16_t *)malloc(FX3_OSD_BYTES);
+    if (!splash || !saved0 || !saved1) {
+        free(splash); free(saved0); free(saved1);
+        snprintf(g_splash_diag, sizeof(g_splash_diag), "oom");
+        return;
+    }
+
+    int lrc = (mode == 1) ? load_rle_rgba4444(src_path, splash) : load_bmp_rgba4444(src_path, splash);
+    if (lrc != 0) {
+        snprintf(g_splash_diag, sizeof(g_splash_diag), "bad_logo rc=%d path=%s", lrc, src_path);
+        free(splash); free(saved0); free(saved1);
+        return;
+    }
+
+    uint64_t grm = 0, scr = 0, sl0 = 0, sl1 = 0;
+    uint64_t p0 = 0, p1 = 0;
+    if (im->libobj_base &&
+        im_read_u64(fd_im_ro, im->libobj_base + FX3_LIBOBJ_GRM_PTR_OFF, &grm) == 0 && grm >= 0x10000ULL &&
+        im_read_u64(fd_im_ro, grm + 0x08ULL, &scr) == 0 && scr >= 0x10000ULL) {
+        if (im_read_u64(fd_im_ro, scr + 0x60ULL, &sl0) == 0 && sl0 >= 0x10000ULL) {
+            (void)im_read_u64(fd_im_ro, sl0 + 0x18ULL, &p0);
+        }
+        if (im_read_u64(fd_im_ro, scr + 0x68ULL, &sl1) == 0 && sl1 >= 0x10000ULL) {
+            (void)im_read_u64(fd_im_ro, sl1 + 0x18ULL, &p1);
+        }
+    }
+
+    /* Use cached /dev/mem (O_RDWR without O_SYNC) + explicit ARM64 dc cvac (~1.2 ms/frame vs 60 ms uncached!) */
+    int mfd = open("/dev/mem", O_RDWR);
+
+    uint16_t *fb0 = NULL, *fb1 = NULL;
+    size_t len0 = 0, len1 = 0;
+    void *m0 = (mfd >= 0) ? map_osd_phys(mfd, p0, &fb0, &len0) : NULL;
+    void *m1 = (mfd >= 0 && p1 != p0) ? map_osd_phys(mfd, p1, &fb1, &len1) : NULL;
+
+    if (fb0) memcpy(saved0, fb0, FX3_OSD_BYTES);
+    if (fb1) memcpy(saved1, fb1, FX3_OSD_BYTES);
+
+    if (fb0 || fb1) {
+        /* Fast ~200 Hz cached memcpy + dc cvac for ~2.0s so im.elf's 30 Hz HUD redraw cannot flicker through */
+        for (int t = 0; t < 400; t++) {
+            if ((t & 7) == 0) {
+                uint32_t sm = 0;
+                if (im_read_u32(fd_im_ro, im->appfw_base + FX3_APPFW_SYSMODE_OFF, &sm) == 0 &&
+                    sm == FX3_SYSMODE_MOVIE) {
+                    break; /* user entered Movie mode: restore immediately */
+                }
+            }
+            if (fb0) { memcpy(fb0, splash, FX3_OSD_BYTES); dcache_clean_range(fb0, FX3_OSD_BYTES); }
+            if (fb1) { memcpy(fb1, splash, FX3_OSD_BYTES); dcache_clean_range(fb1, FX3_OSD_BYTES); }
+            usleep(4000u);
+        }
+        /* Restore original OSD buffers cleanly */
+        if (fb0) { memcpy(fb0, saved0, FX3_OSD_BYTES); dcache_clean_range(fb0, FX3_OSD_BYTES); }
+        if (fb1) { memcpy(fb1, saved1, FX3_OSD_BYTES); dcache_clean_range(fb1, FX3_OSD_BYTES); }
+        snprintf(g_splash_diag, sizeof(g_splash_diag),
+                 "ok p0=0x%llx p1=0x%llx src=%s",
+                 (unsigned long long)p0, (unsigned long long)p1, src_path);
+    } else {
+        snprintf(g_splash_diag, sizeof(g_splash_diag),
+                 "no_fb p0=0x%llx p1=0x%llx", (unsigned long long)p0, (unsigned long long)p1);
+    }
+
+    if (m0) munmap(m0, len0);
+    if (m1) munmap(m1, len1);
+    if (mfd >= 0) close(mfd);
+    free(splash); free(saved0); free(saved1);
+}
+
 static void write_status_file(const struct og_im *im, uint32_t sysmode, int c1_val, const char *note) {
     char tmp[128];
     snprintf(tmp, sizeof(tmp), "%s.tmp", OG_STATUS_PATH);
@@ -779,12 +994,13 @@ static void write_status_file(const struct og_im *im, uint32_t sysmode, int c1_v
         "pid=%d im_pid=%d applied=%d cur_mode=%u want_mode=%u last_rc=%d\n"
         "sysmode=%u c1_count=%d c1_addr0=0x%llx c1_val=%d toggles=%u applies=%u\n"
         "libmpr=0x%llx appfw=0x%llx libobj=0x%llx\n"
+        "splash=%s\n"
         "note=%s\n",
         (int)getpid(), im->pid, g_applied_once, g_cur_mode, g_want_mode, g_last_rc,
         sysmode, im->c1_count, (unsigned long long)(im->c1_count > 0 ? im->c1_addrs[0] : 0ULL),
         c1_val, g_toggle_count, g_apply_count,
         (unsigned long long)im->libmpr_base, (unsigned long long)im->appfw_base,
-        (unsigned long long)im->libobj_base, note ? note : "");
+        (unsigned long long)im->libobj_base, g_splash_diag, note ? note : "");
     fclose(fp);
     (void)rename(tmp, OG_STATUS_PATH);
 }
@@ -967,16 +1183,17 @@ int main(int argc, char **argv) {
             g_movie_in_pb = 1;
         }
 
-        /* Every 1s while in Photo mode, check av-cam.bin sentinel (0xbf8e70):
-         * if Sony reloaded av-cam.bin to stock (0x08701000) after warm wake/suspend, re-apply
-         * and refresh InfraInput C1 address (im.elf reallocates InfraInput table across wakes!). */
-        if (g_applied_once && sysmode != FX3_SYSMODE_MOVIE && (tick % 10u) == 0u) {
+        /* Every 1s (in ANY mode!), check av-cam.bin sentinel (0xbf8e70):
+         * if Sony reloaded av-cam.bin to stock (0x08701000) after warm wake/suspend, mark
+         * g_applied_once = 0 immediately so we re-apply as soon as camera is not in Movie mode! */
+        if (g_applied_once && (tick % 10u) == 0u) {
             if (fd_devmem_ro >= 0) {
                 uint32_t sw = 0;
                 if (pread(fd_devmem_ro, &sw, 4, (off_t)(FX3_AVCAM_PHYS_BASE + FX3_AVCAM_SENTINEL_OFF)) == 4 &&
                     sw == FX3_AVCAM_SENTINEL_STOCK) {
                     im.c1_count = 0;       /* force fresh InfraInput lookup after warm wake! */
                     g_movie_in_pb = 0;     /* Movie pipeline is fresh after wake! */
+                    g_splash_shown = 0;    /* allow boot splash again on fresh wake! */
                     if (g_want_mode != OG_MODE_OFF) {
                         g_applied_once = 0;
                     }
@@ -1004,6 +1221,11 @@ int main(int argc, char **argv) {
                     tally_blink(&libs, 2, 120, 120); /* 2 quick blinks = Open Gate 4K ON */
                 } else if (g_cur_mode == OG_MODE_PLAYBACK_ONLY) {
                     tally_blink(&libs, 1, 450, 0);   /* 1 long blink = Stock 16:9 + 3:2 PB */
+                }
+                if (!g_splash_shown) {
+                    g_splash_shown = 1;
+                    show_boot_splash(&im, fd_im_ro);
+                    write_status_file(&im, sysmode, 0, "applied_boot_splash");
                 }
             } else {
                 write_status_file(&im, sysmode, 0, "apply_retry");

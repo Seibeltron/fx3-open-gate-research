@@ -7,6 +7,7 @@ out/
 deploy_permanent/out/
 deploy_permanent/opengated
 deploy_permanent/og_payload.h
+deploy_permanent/logo_payload.h
 deploy_permanent/bt_inplace.sh
 deploy_permanent/fserr_patched.sh
 deploy_permanent/gfp_patched.sh
@@ -15,6 +16,8 @@ deploy_permanent/sha_host_test
 *.so
 *.bin
 *.DAT
+*.rle
+OPENGATE_BOOT*.BMP
 expected_ad_*.h
 readcheck_avdec32.c
 .DS_Store
