@@ -30,6 +30,11 @@
 4. Python 3.10+ with `ziglang` installed (`pip install ziglang`) to cross-compile the AArch64 binaries locally.
 
 ## Step 1 — Build locally from source (no Sony binaries redistributed)
+
+**macOS 1-click guided build (easiest):**
+Double-click `deploy_permanent/setup_and_build.command`. It clones `ArcaneLantern/fx3-open-gate-test` beside this repo if missing, lets you drag-and-drop your unpacked FX3 7.02 folder, installs `ziglang` into a local `.venv`, compiles all binaries, verifies SHA-256s, and runs all 3 offline simulated USB selftests.
+
+**Manual CLI build (macOS / Linux / Windows):**
 ```bash
 # From the repository root:
 python3 -m venv .venv
