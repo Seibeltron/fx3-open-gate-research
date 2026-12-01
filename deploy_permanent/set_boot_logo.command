@@ -75,7 +75,7 @@ else
     status=$?
     [ -d "$out" ] && chown -R "$SUDO_UID:$SUDO_GID" "$out"
     rm -f "$PWD/libJit_fx3_logo.so"
-    exit $status' run "$OUT" "$KIT_DIR" "$USB_PY" "$ZIG_PY" "$ZIG_PY" "$PWD/set_boot_logo.py" "$IMG" "${EXTRA_ARGS[@]}" --go
+    exit $status' run "$OUT" "$KIT_DIR" "$USB_PY" "$ZIG_PY" "$ZIG_PY" "$PWD/set_boot_logo.py" "$IMG" ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} --go
   status=$?
 fi
 

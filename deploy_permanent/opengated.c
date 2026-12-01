@@ -79,6 +79,10 @@ enum {
 #define OG_PERSIST_SCHEMA         2u
 #define OG_PERSIST_PATH           "/setting/open_gate.dat"
 #define OG_PERSIST_TMP            "/setting/open_gate.dat.tmp"
+#define OG_DSQ_MAGIC              0x3144474fu    /* 'OGD1' */
+#define OG_DSQ_PATH               "/setting/open_gate_dsq.dat"
+#define OG_DSQ_TMP                "/setting/open_gate_dsq.dat.tmp"
+#define OG_DSQ_COUNT              7u
 #define OG_LOCK_PATH              "/tmp_wbshd/opengated.lock"
 #define OG_STATUS_PATH            "/tmp_wbshd/opengated_status.txt"
 #define OG_SELFCHECK_PATH         "/tmp_wbshd/opengated_selfcheck.txt"
@@ -140,6 +144,7 @@ static uint32_t g_want_mode = OG_MODE_OPEN_GATE_4K;
 static int      g_applied_once = 0;
 static int      g_movie_in_pb = 0;  /* set when Movie mode (sysmode==3) ran while in Stock 16:9 */
 static int      g_splash_shown = 0; /* 1 once OPENGATE_BOOT.BMP has displayed on this boot/wake */
+static uint32_t g_dsq_idx = 0;      /* 0=1.00x(3:2), 1=1.33x, 2=1.50x, 3=1.60x, 4=1.65x, 5=1.80x, 6=2.00x */
 static char     g_splash_diag[192] = "none";
 static int      g_last_rc = 0;
 static uint32_t g_toggle_count = 0;
@@ -985,18 +990,231 @@ static void show_boot_splash(const struct og_im *im, int fd_im_ro) {
     free(splash); free(saved0); free(saved1);
 }
 
+/* Unicorn-verified (0x1df794 / 0x1df458 / 0x128438 AF frame-check PASS [1,1,1]) anamorphic
+ * de-squeeze ratios for 3:2 Open Gate with Sony menu De-Squeeze OFF (keeps AF-C + Eye AF + IBIS active!).
+ */
+struct og_dsq_preset {
+    uint8_t  num;
+    uint8_t  den;
+    uint16_t y43, h43;
+    uint16_t y32, h32;
+    const char *banner;
+};
+
+static const struct og_dsq_preset g_dsq_presets[OG_DSQ_COUNT] = {
+    {  2u,  3u,  26u, 428u,   0u, 480u, "DE-SQUEEZE: OFF (3:2)"  }, /* exact S16 bytes */
+    {  1u,  2u,  80u, 320u,  60u, 360u, "DE-SQUEEZE: 1.33X + AF" },
+    {  4u,  9u,  98u, 283u,  80u, 320u, "DE-SQUEEZE: 1.50X + AF" },
+    {  5u, 12u, 107u, 266u,  90u, 300u, "DE-SQUEEZE: 1.60X + AF" },
+    { 40u, 99u, 111u, 258u,  95u, 290u, "DE-SQUEEZE: 1.65X + AF" },
+    { 10u, 27u, 122u, 237u, 107u, 266u, "DE-SQUEEZE: 1.80X + AF" },
+    {  1u,  3u, 134u, 213u, 120u, 240u, "DE-SQUEEZE: 2.00X + AF" },
+};
+
+static void dsq_load(uint32_t *out_idx) {
+    *out_idx = 0u;
+    int fd = open(OG_DSQ_PATH, O_RDONLY);
+    if (fd < 0) return;
+    struct og_persist rec;
+    ssize_t r = read(fd, &rec, sizeof(rec));
+    close(fd);
+    if (r == (ssize_t)sizeof(rec) &&
+        rec.magic == OG_DSQ_MAGIC &&
+        rec.schema == 1u &&
+        rec.inv_mode == ~rec.mode &&
+        rec.mode < OG_DSQ_COUNT) {
+        *out_idx = rec.mode;
+    }
+}
+
+static int dsq_save(uint32_t idx) {
+    if (idx >= OG_DSQ_COUNT) return OG_ERR_BAD_MODE;
+    struct og_persist rec = { OG_DSQ_MAGIC, 1u, idx, ~idx };
+    int fd = open(OG_DSQ_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return OG_ERR_PERSIST;
+    ssize_t w = write(fd, &rec, sizeof(rec));
+    int f = fsync(fd);
+    close(fd);
+    if (w != (ssize_t)sizeof(rec) || f != 0) { unlink(OG_DSQ_TMP); return OG_ERR_PERSIST; }
+    if (rename(OG_DSQ_TMP, OG_DSQ_PATH) != 0) { unlink(OG_DSQ_TMP); return OG_ERR_PERSIST; }
+    return OG_OK;
+}
+
+static int apply_desqueeze_ratio(struct og_libs *libs, struct og_im *im, uint32_t idx) {
+    if (idx >= OG_DSQ_COUNT) return OG_ERR_BAD_MODE;
+    struct og_ctx ctx;
+    int rc = ctx_open(&ctx, libs, im);
+    if (rc != OG_OK) { ctx_close(&ctx); return rc; }
+
+    uint32_t sysmode = FX3_SYSMODE_MOVIE;
+    if (im_read_u32(ctx.fd_im_mem, im->appfw_base + FX3_APPFW_SYSMODE_OFF, &sysmode) != 0 ||
+        sysmode == FX3_SYSMODE_MOVIE) {
+        ctx_close(&ctx);
+        return OG_ERR_IN_MOVIE;
+    }
+
+    uint8_t cur[8];
+    if (dom_read(&ctx, DOM_CP, 0x1df7b8u, cur, 8) != OG_OK ||
+        cur[0] != 0x4fu || cur[1] != 0xf0u || cur[3] != 0x0eu ||
+        cur[5] != 0x20u || cur[6] != 0x07u || cur[7] != 0xe0u) {
+        ctx_close(&ctx);
+        return OG_ERR_FOREIGN;
+    }
+
+    const struct og_dsq_preset *p = &g_dsq_presets[idx];
+    uint8_t w_ratio[8] = { 0x4fu, 0xf0u, p->num, 0x0eu, p->den, 0x20u, 0x07u, 0xe0u };
+    uint8_t r43[8] = {
+        0u, 0u, (uint8_t)(p->y43 & 0xffu), (uint8_t)(p->y43 >> 8),
+        0x80u, 0x02u, (uint8_t)(p->h43 & 0xffu), (uint8_t)(p->h43 >> 8)
+    };
+    uint8_t r32[8] = {
+        0u, 0u, (uint8_t)(p->y32 & 0xffu), (uint8_t)(p->y32 >> 8),
+        0x80u, 0x02u, (uint8_t)(p->h32 & 0xffu), (uint8_t)(p->h32 >> 8)
+    };
+
+    rc = dom_write_verify(&ctx, DOM_CP, 0x1df7b8u, w_ratio, 8);
+    static const uint32_t tbls[3] = { 0xd2e510u, 0xd2e588u, 0xd2e600u };
+    for (int t = 0; rc == OG_OK && t < 3; t++) {
+        rc = dom_write_verify(&ctx, DOM_CP, tbls[t] + 0x18u, r43, 8);
+        if (rc == OG_OK) rc = dom_write_verify(&ctx, DOM_CP, tbls[t] + 0x40u, r32, 8);
+        if (rc == OG_OK) rc = dom_write_verify(&ctx, DOM_CP, tbls[t] + 0x68u, r43, 8);
+    }
+    ctx_close(&ctx);
+    return rc;
+}
+
+/* Compact 5x7 uppercase bitmap font (only chars needed for clean OSD status pills) */
+static const uint8_t *font5x7_glyph(char c) {
+    static const struct { char ch; uint8_t rows[7]; } tbl[] = {
+        {'A',{0x0e,0x11,0x11,0x1f,0x11,0x11,0x11}}, {'B',{0x1e,0x11,0x11,0x1e,0x11,0x11,0x1e}},
+        {'C',{0x0e,0x11,0x10,0x10,0x10,0x11,0x0e}}, {'D',{0x1c,0x12,0x11,0x11,0x11,0x12,0x1c}},
+        {'E',{0x1f,0x10,0x10,0x1e,0x10,0x10,0x1f}}, {'F',{0x1f,0x10,0x10,0x1e,0x10,0x10,0x10}},
+        {'G',{0x0e,0x11,0x10,0x17,0x11,0x11,0x0f}}, {'K',{0x11,0x12,0x14,0x18,0x14,0x12,0x11}},
+        {'N',{0x11,0x19,0x15,0x13,0x11,0x11,0x11}}, {'O',{0x0e,0x11,0x11,0x11,0x11,0x11,0x0e}},
+        {'P',{0x1e,0x11,0x11,0x1e,0x10,0x10,0x10}}, {'Q',{0x0e,0x11,0x11,0x11,0x15,0x12,0x0d}},
+        {'R',{0x1e,0x11,0x11,0x1e,0x14,0x12,0x11}}, {'S',{0x0f,0x10,0x10,0x0e,0x01,0x01,0x1e}},
+        {'T',{0x1f,0x04,0x04,0x04,0x04,0x04,0x04}}, {'U',{0x11,0x11,0x11,0x11,0x11,0x11,0x0e}},
+        {'X',{0x11,0x11,0x0a,0x04,0x0a,0x11,0x11}}, {'Z',{0x1f,0x01,0x02,0x04,0x08,0x10,0x1f}},
+        {'0',{0x0e,0x11,0x13,0x15,0x19,0x11,0x0e}}, {'1',{0x04,0x0c,0x04,0x04,0x04,0x04,0x0e}},
+        {'2',{0x0e,0x11,0x01,0x06,0x08,0x10,0x1f}}, {'3',{0x1e,0x01,0x01,0x0e,0x01,0x01,0x1e}},
+        {'5',{0x1f,0x10,0x1e,0x01,0x01,0x11,0x0e}}, {'6',{0x06,0x08,0x10,0x1e,0x11,0x11,0x0e}},
+        {'8',{0x0e,0x11,0x11,0x0e,0x11,0x11,0x0e}}, {'9',{0x0e,0x11,0x11,0x0f,0x01,0x02,0x0c}},
+        {'.',{0x00,0x00,0x00,0x00,0x00,0x0c,0x0c}}, {':',{0x00,0x0c,0x0c,0x00,0x0c,0x0c,0x00}},
+        {'-',{0x00,0x00,0x00,0x1f,0x00,0x00,0x00}}, {'+',{0x00,0x04,0x04,0x1f,0x04,0x04,0x00}},
+        {'(',{0x02,0x04,0x08,0x08,0x08,0x04,0x02}}, {')',{0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
+        {' ',{0x00,0x00,0x00,0x00,0x00,0x00,0x00}},
+    };
+    if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+    for (size_t i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+        if (tbl[i].ch == c) return tbl[i].rows;
+    }
+    return tbl[sizeof(tbl) / sizeof(tbl[0]) - 1].rows;
+}
+
+/* Draw a crisp, flicker-free centered OSD toast pill (~1.0s) over the live 640x480 RGBA4444 OSD,
+ * saving and restoring only the pill band (64 rows) cleanly. Aborts immediately on Movie mode.
+ */
+static void show_osd_pill(const struct og_im *im, int fd_im_ro, const char *text, uint16_t border_px, int ms) {
+    uint64_t grm = 0, scr = 0, sl0 = 0, sl1 = 0, p0 = 0, p1 = 0;
+    if (!im->libobj_base ||
+        im_read_u64(fd_im_ro, im->libobj_base + FX3_LIBOBJ_GRM_PTR_OFF, &grm) != 0 || grm < 0x10000ULL ||
+        im_read_u64(fd_im_ro, grm + 0x08ULL, &scr) != 0 || scr < 0x10000ULL) return;
+    if (im_read_u64(fd_im_ro, scr + 0x60ULL, &sl0) == 0 && sl0 >= 0x10000ULL)
+        (void)im_read_u64(fd_im_ro, sl0 + 0x18ULL, &p0);
+    if (im_read_u64(fd_im_ro, scr + 0x68ULL, &sl1) == 0 && sl1 >= 0x10000ULL)
+        (void)im_read_u64(fd_im_ro, sl1 + 0x18ULL, &p1);
+
+    int mfd = open("/dev/mem", O_RDWR);
+    if (mfd < 0) return;
+    uint16_t *fb0 = NULL, *fb1 = NULL;
+    size_t len0 = 0, len1 = 0;
+    void *m0 = map_osd_phys(mfd, p0, &fb0, &len0);
+    void *m1 = (p1 != p0) ? map_osd_phys(mfd, p1, &fb1, &len1) : NULL;
+    if (!fb0 && !fb1) { close(mfd); return; }
+
+    const uint32_t band_y = 208u, band_h = 64u;
+    const uint32_t pill_x = 60u, pill_w = 520u;
+    const size_t band_bytes = (size_t)band_h * FX3_OSD_W * 2u;
+    uint16_t *saved0 = (uint16_t *)malloc(band_bytes);
+    uint16_t *saved1 = (uint16_t *)malloc(band_bytes);
+    uint16_t *band   = (uint16_t *)malloc(band_bytes);
+    if (!saved0 || !saved1 || !band) {
+        free(saved0); free(saved1); free(band);
+        if (m0) munmap(m0, len0);
+        if (m1) munmap(m1, len1);
+        close(mfd);
+        return;
+    }
+
+    if (fb0) memcpy(saved0, fb0 + band_y * FX3_OSD_W, band_bytes);
+    if (fb1) memcpy(saved1, fb1 + band_y * FX3_OSD_W, band_bytes);
+    memcpy(band, fb0 ? saved0 : saved1, band_bytes);
+
+    /* Render pill background + 3px colored border */
+    for (uint32_t y = 0; y < band_h; y++) {
+        for (uint32_t x = pill_x; x < pill_x + pill_w; x++) {
+            int is_bdr = (y < 3u || y >= band_h - 3u || x < pill_x + 3u || x >= pill_x + pill_w - 3u);
+            band[y * FX3_OSD_W + x] = is_bdr ? border_px : 0x111eu;
+        }
+    }
+
+    /* Render centered 3x-scaled 5x7 crisp white text */
+    uint32_t tlen = (uint32_t)strlen(text);
+    const uint32_t scale = 3u;
+    const uint32_t adv = 6u * scale; /* 18 px per char */
+    uint32_t total_w = (tlen > 0u) ? (tlen * adv - scale) : 0u;
+    uint32_t tx0 = (total_w < pill_w) ? (pill_x + (pill_w - total_w) / 2u) : (pill_x + 8u);
+    uint32_t ty0 = (band_h - 7u * scale) / 2u;
+    for (uint32_t i = 0; i < tlen; i++) {
+        const uint8_t *g = font5x7_glyph(text[i]);
+        uint32_t cx = tx0 + i * adv;
+        if (cx + 5u * scale >= pill_x + pill_w - 4u) break;
+        for (uint32_t ry = 0; ry < 7u; ry++) {
+            for (uint32_t rx = 0; rx < 5u; rx++) {
+                if (g[ry] & (0x10u >> rx)) {
+                    for (uint32_t sy = 0; sy < scale; sy++)
+                        for (uint32_t sx = 0; sx < scale; sx++)
+                            band[(ty0 + ry * scale + sy) * FX3_OSD_W + (cx + rx * scale + sx)] = 0xffffu;
+                }
+            }
+        }
+    }
+
+    int iters = ms / 5;
+    if (iters < 20) iters = 20;
+    for (int t = 0; t < iters; t++) {
+        if ((t & 7) == 0) {
+            uint32_t sm = 0;
+            if (im_read_u32(fd_im_ro, im->appfw_base + FX3_APPFW_SYSMODE_OFF, &sm) == 0 &&
+                sm == FX3_SYSMODE_MOVIE) break;
+        }
+        if (fb0) { memcpy(fb0 + band_y * FX3_OSD_W, band, band_bytes); dcache_clean_range(fb0 + band_y * FX3_OSD_W, band_bytes); }
+        if (fb1) { memcpy(fb1 + band_y * FX3_OSD_W, band, band_bytes); dcache_clean_range(fb1 + band_y * FX3_OSD_W, band_bytes); }
+        usleep(5000u);
+    }
+
+    if (fb0) { memcpy(fb0 + band_y * FX3_OSD_W, saved0, band_bytes); dcache_clean_range(fb0 + band_y * FX3_OSD_W, band_bytes); }
+    if (fb1) { memcpy(fb1 + band_y * FX3_OSD_W, saved1, band_bytes); dcache_clean_range(fb1 + band_y * FX3_OSD_W, band_bytes); }
+
+    free(saved0); free(saved1); free(band);
+    if (m0) munmap(m0, len0);
+    if (m1) munmap(m1, len1);
+    close(mfd);
+}
+
 static void write_status_file(const struct og_im *im, uint32_t sysmode, int c1_val, const char *note) {
     char tmp[128];
     snprintf(tmp, sizeof(tmp), "%s.tmp", OG_STATUS_PATH);
     FILE *fp = fopen(tmp, "w");
     if (!fp) return;
     fprintf(fp,
-        "pid=%d im_pid=%d applied=%d cur_mode=%u want_mode=%u last_rc=%d\n"
+        "pid=%d im_pid=%d applied=%d cur_mode=%u want_mode=%u dsq=%u(%s) last_rc=%d\n"
         "sysmode=%u c1_count=%d c1_addr0=0x%llx c1_val=%d toggles=%u applies=%u\n"
         "libmpr=0x%llx appfw=0x%llx libobj=0x%llx\n"
         "splash=%s\n"
         "note=%s\n",
-        (int)getpid(), im->pid, g_applied_once, g_cur_mode, g_want_mode, g_last_rc,
+        (int)getpid(), im->pid, g_applied_once, g_cur_mode, g_want_mode, g_dsq_idx,
+        g_dsq_presets[g_dsq_idx < OG_DSQ_COUNT ? g_dsq_idx : 0u].banner, g_last_rc,
         sysmode, im->c1_count, (unsigned long long)(im->c1_count > 0 ? im->c1_addrs[0] : 0ULL),
         c1_val, g_toggle_count, g_apply_count,
         (unsigned long long)im->libmpr_base, (unsigned long long)im->appfw_base,
@@ -1143,6 +1361,7 @@ int main(int argc, char **argv) {
     if (!has_override) {
         persist_load(&boot_mode);
     }
+    dsq_load(&g_dsq_idx);
     g_want_mode = boot_mode;
     write_status_file(&im, 99, 0, "boot_ready");
 
@@ -1208,6 +1427,7 @@ int main(int argc, char **argv) {
 
         /* Initial / pending mode apply whenever NOT in Movie mode */
         if (!g_applied_once && sysmode != FX3_SYSMODE_MOVIE) {
+            if (g_dsq_idx != 0u) (void)apply_desqueeze_ratio(&libs, &im, 0u); /* normalize S16 before reconcile */
             int rc = reconcile(&libs, &im, g_want_mode);
             g_last_rc = rc;
             if (rc == OG_OK) {
@@ -1215,6 +1435,9 @@ int main(int argc, char **argv) {
                 g_applied_once = 1;
                 g_movie_in_pb = 0;
                 g_apply_count++;
+                if (g_cur_mode == OG_MODE_OPEN_GATE_4K && g_dsq_idx != 0u) {
+                    (void)apply_desqueeze_ratio(&libs, &im, g_dsq_idx);
+                }
                 find_c1_addrs(fd_im_ro, &im);
                 write_status_file(&im, sysmode, 0, "applied_boot");
                 if (g_cur_mode == OG_MODE_OPEN_GATE_4K) {
@@ -1233,7 +1456,10 @@ int main(int argc, char **argv) {
             }
         }
 
-        /* Poll live C1 (0x00000066) button in Photo mode (when not locked by SD override) */
+        /* Poll live C1 (0x00000066) button in Photo mode:
+         *   - Short tap (100ms..500ms, released) while Open Gate active -> cycle De-Squeeze + AF + IBIS ratio live!
+         *   - Long hold (>= 1.5s) -> toggle Open Gate 3:2 <-> Stock 16:9 (+ 3:2 PB)
+         */
         int c1_down = 0;
         if (!has_override && sysmode != FX3_SYSMODE_MOVIE) {
             c1_down = read_c1_pressed(fd_im_ro, &im);
@@ -1245,15 +1471,16 @@ int main(int argc, char **argv) {
                                              ? OG_MODE_PLAYBACK_ONLY
                                              : OG_MODE_OPEN_GATE_4K;
                         if (next_mode == OG_MODE_OPEN_GATE_4K && g_movie_in_pb) {
-                            /* Warm 16:9 Movie buffers already ran on this wake: save OPEN_GATE_4K
-                             * cleanly without hot-patching (avoids purple screen / watchdog crash).
-                             * 3 quick red blinks = saved; flip Power OFF->ON for clean 3:2! */
                             g_want_mode = OG_MODE_OPEN_GATE_4K;
                             g_toggle_count++;
                             (void)persist_save(OG_MODE_OPEN_GATE_4K);
                             write_status_file(&im, sysmode, 1, "c1_saved_reboot_for_og");
                             tally_blink(&libs, 3, 100, 100);
+                            show_osd_pill(&im, fd_im_ro, "REBOOT FOR 3:2", 0xf33fu, 1100);
                         } else {
+                            if (g_cur_mode == OG_MODE_OPEN_GATE_4K && g_dsq_idx != 0u) {
+                                (void)apply_desqueeze_ratio(&libs, &im, 0u); /* restore S16 2/3 before reconcile */
+                            }
                             int rc = reconcile(&libs, &im, next_mode);
                             g_last_rc = rc;
                             if (rc == OG_OK) {
@@ -1262,12 +1489,17 @@ int main(int argc, char **argv) {
                                 g_applied_once = 1;
                                 g_toggle_count++;
                                 g_apply_count++;
+                                if (next_mode == OG_MODE_OPEN_GATE_4K && g_dsq_idx != 0u) {
+                                    (void)apply_desqueeze_ratio(&libs, &im, g_dsq_idx);
+                                }
                                 (void)persist_save(next_mode);
                                 write_status_file(&im, sysmode, 1, "c1_toggled");
                                 if (next_mode == OG_MODE_OPEN_GATE_4K) {
-                                    tally_blink(&libs, 2, 120, 120); /* 2 quick blinks = Open Gate 4K ON */
+                                    tally_blink(&libs, 2, 120, 120);
+                                    show_osd_pill(&im, fd_im_ro, "OPEN GATE 3:2 ON", 0x3f6fu, 1100);
                                 } else {
-                                    tally_blink(&libs, 1, 450, 0);   /* 1 long blink = Stock 16:9 + 3:2 PB */
+                                    tally_blink(&libs, 1, 450, 0);
+                                    show_osd_pill(&im, fd_im_ro, "STOCK 16:9 + 3:2 PB", 0x49ffu, 1100);
                                 }
                             } else {
                                 write_status_file(&im, sysmode, 1, "c1_toggle_err");
@@ -1278,6 +1510,19 @@ int main(int argc, char **argv) {
                     }
                 }
             } else {
+                /* Released C1: short tap (1..5 ticks = 100..500ms) cycles De-Squeeze + AF + IBIS ratio live! */
+                if (!toggled_while_held && hold_ticks >= 1u && hold_ticks <= 5u &&
+                    g_applied_once && g_cur_mode == OG_MODE_OPEN_GATE_4K) {
+                    uint32_t next_dsq = (g_dsq_idx + 1u) % OG_DSQ_COUNT;
+                    int drc = apply_desqueeze_ratio(&libs, &im, next_dsq);
+                    if (drc == OG_OK) {
+                        g_dsq_idx = next_dsq;
+                        (void)dsq_save(g_dsq_idx);
+                        write_status_file(&im, sysmode, 0, "c1_dsq_cycled");
+                        show_osd_pill(&im, fd_im_ro, g_dsq_presets[g_dsq_idx].banner,
+                                      (g_dsq_idx == 0u) ? 0xaaafu : 0xfb3fu, 1000);
+                    }
+                }
                 hold_ticks = 0;
                 toggled_while_held = 0;
             }

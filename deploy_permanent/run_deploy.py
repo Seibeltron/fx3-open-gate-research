@@ -5,6 +5,7 @@ Requires a local clone of ArcaneLantern/fx3-open-gate-test (with its Python USB 
   - $FX3_KIT_DIR, or
   - ../fx3-open-gate-test (sibling directory next to this repo).
 """
+from __future__ import annotations
 import argparse
 import hashlib
 import json
@@ -50,9 +51,9 @@ import fx3_run as FX  # noqa: E402
 
 FIRMWARE = "7.02"
 INSTALL_LIB = HERE / "libJit_fx3_install.so"
-INSTALL_SHA256 = "559c0d65f61adbc84409d557efc71233980ae5bc7570e3e67f06e5c03a9f0f95"
+INSTALL_SHA256 = "96569f6044edbd41dc3c26fb6ee8512303ade4d6e82e5a362b4e4dde7b2aaa22"
 UNINSTALL_LIB = HERE / "libJit_fx3_uninstall.so"
-UNINSTALL_SHA256 = "aa4429d7b16bf74557d7651ca7d3c0b8c38cdcad3017ab41abde98aea99171f7"
+UNINSTALL_SHA256 = "d0006b223909c6a1abe22411cbdefa07bbd4f5e3ccc4194e517d12f8e2862d6b"
 STATUS_LIB = HERE / "libJit_fx3_status.so"
 STATUS_SHA256 = "c5342c258127da7546c1ef91bd73d68babbc5d58fcf4651291141034698fb3a7"
 DEVINFO = CT6 / "helper_fx3" / "DeviceInfo.xml"

@@ -519,6 +519,8 @@ static void do_uninstall(void) {
     sys_unlink(OLD_OG_SO);
     sys_unlink(OLD_OG_DAEMON);
     sys_unlink(OG_PERSIST_PATH);
+    sys_unlink("/setting/open_gate_dsq.dat");
+    sys_unlink("/setting/opengate_boot.rle");
     sys_unlink("/tmp/opengated.lock");
     sys_unlink("/tmp/opengated_status.txt");
     sys_sync();

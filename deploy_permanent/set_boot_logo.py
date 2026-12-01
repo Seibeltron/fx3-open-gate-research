@@ -11,6 +11,7 @@ Usage:
   python3 set_boot_logo.py /path/to/logo.png [--invert] [--scale 0.58] [--bg black] [--build-only | --go]
   python3 set_boot_logo.py --clear [--build-only | --go]
 """
+from __future__ import annotations
 import argparse
 import os
 import shutil
@@ -71,54 +72,55 @@ def find_usb_python() -> str:
     )
 
 
+def find_ffmpeg() -> str:
+    for cand in (
+        shutil.which("ffmpeg"),
+        "/opt/homebrew/bin/ffmpeg",
+        "/usr/local/bin/ffmpeg",
+        "/usr/bin/ffmpeg",
+    ):
+        if cand and Path(cand).is_file():
+            return cand
+    sys.exit("ffmpeg not found in PATH or /opt/homebrew/bin. Install with `brew install ffmpeg` (macOS) or your package manager.")
+
+
 def encode_image_to_ogb1(src: Path, bg: str, scale: float, invert: bool, preview: Path | None) -> bytes:
-    ffmpeg = shutil.which("ffmpeg")
-    if not ffmpeg:
-        sys.exit("ffmpeg not found in PATH. Install with `brew install ffmpeg` (macOS) or your package manager.")
+    ffmpeg = find_ffmpeg()
 
     max_w = max(16, int(round(640 * scale)))
     max_h = max(16, int(round(480 * scale)))
 
-    fg_chain = "format=rgba"
-    if invert:
-        fg_chain += ",negate=negate_alpha=0"
-    fg_chain += f",scale={max_w}:{max_h}:force_original_aspect_ratio=decrease:flags=lanczos"
+    def render_raw(smooth: str) -> bytes:
+        fg_chain = "format=rgba"
+        if invert:
+            fg_chain += ",negate=negate_alpha=0"
+        fg_chain += f",scale={max_w}:{max_h}:force_original_aspect_ratio=decrease:flags=lanczos{smooth}"
+        filt = (
+            f"color=c={bg}:s=640x480:d=1[bg];"
+            f"[0:v]{fg_chain}[fg];"
+            f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,format=rgb24"
+        )
+        raw_bytes = subprocess.run([
+            ffmpeg, "-v", "error",
+            "-i", str(src),
+            "-filter_complex", filt,
+            "-frames:v", "1",
+            "-f", "rawvideo",
+            "-pix_fmt", "rgb24",
+            "pipe:1",
+        ], check=True, stdout=subprocess.PIPE).stdout
+        if len(raw_bytes) != 640 * 480 * 3:
+            sys.exit(f"Unexpected rendered frame size: {len(raw_bytes)} bytes")
+        return raw_bytes
 
-    filt = (
-        f"color=c={bg}:s=640x480:d=1[bg];"
-        f"[0:v]{fg_chain}[fg];"
-        f"[bg][fg]overlay=(W-w)/2:(H-h)/2:shortest=1,format=rgb24"
-    )
-
-    raw = subprocess.run([
-        ffmpeg, "-v", "error",
-        "-i", str(src),
-        "-filter_complex", filt,
-        "-frames:v", "1",
-        "-f", "rawvideo",
-        "-pix_fmt", "rgb24",
-        "pipe:1",
-    ], check=True, stdout=subprocess.PIPE).stdout
-
-    if len(raw) != 640 * 480 * 3:
-        sys.exit(f"Unexpected rendered frame size: {len(raw)} bytes")
-
-    if preview:
-        subprocess.run([
-            ffmpeg, "-y", "-v", "error",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "640x480", "-i", "pipe:0",
-            "-frames:v", "1", str(preview),
-        ], input=raw, check=True)
-
-    # Try full 4-bit RGBA4444 first; if a complex photo exceeds MAX_RLE_BYTES, gently quantize
-    for mask in (0xF, 0xE, 0xC, 0x8):
+    def rle_encode(raw_bytes: bytes, mask: int) -> tuple[int, bytes]:
         runs = []
         prev = None
         cnt = 0
-        for i in range(0, len(raw), 3):
-            r4 = (raw[i] >> 4) & mask
-            g4 = (raw[i + 1] >> 4) & mask
-            b4 = (raw[i + 2] >> 4) & mask
+        for i in range(0, len(raw_bytes), 3):
+            r4 = (raw_bytes[i] >> 4) & mask
+            g4 = (raw_bytes[i + 1] >> 4) & mask
+            b4 = (raw_bytes[i + 2] >> 4) & mask
             px = (r4 << 12) | (g4 << 8) | (b4 << 4) | 0xF
             if px == prev and cnt < 65535:
                 cnt += 1
@@ -129,15 +131,35 @@ def encode_image_to_ogb1(src: Path, bg: str, scale: float, invert: bool, preview
                 cnt = 1
         if prev is not None:
             runs.append((cnt, prev))
-
         payload = bytearray(b"OGB1")
         payload += struct.pack("<I", len(runs))
         for c_val, p_val in runs:
             payload += struct.pack("<HH", c_val, p_val)
+        return len(runs), bytes(payload)
 
+    raw_sharp = render_raw("")
+    if preview:
+        subprocess.run([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "640x480", "-i", "pipe:0",
+            "-frames:v", "1", str(preview),
+        ], input=raw_sharp, check=True)
+
+    attempts = [
+        (raw_sharp, 0xF, "4-bit"),
+        (raw_sharp, 0xE, "3-bit"),
+        (None,      0xE, "3-bit+smooth"),
+        (raw_sharp, 0xC, "2-bit"),
+        (raw_sharp, 0x8, "1-bit"),
+    ]
+    payload = b""
+    for raw_buf, mask, tag in attempts:
+        if raw_buf is None:
+            raw_buf = render_raw(",hqdn3d=8:8:0:0")
+        n_runs, payload = rle_encode(raw_buf, mask)
         if len(payload) <= MAX_RLE_BYTES:
-            print(f"Encoded OGB1 RLE: {len(runs)} runs, {len(payload):,} bytes (mask=0x{mask:x})")
-            return bytes(payload)
+            print(f"Encoded OGB1 RLE: {n_runs} runs, {len(payload):,} bytes ({tag}, mask=0x{mask:x})")
+            return payload
 
     sys.exit(
         f"Image too complex to fit in 56 KB RLE even after quantization ({len(payload):,} B). "
